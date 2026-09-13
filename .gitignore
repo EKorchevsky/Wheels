@@ -10,6 +10,7 @@ __pycache__/
 
 .env
 .env.local
+next.config.ts
 
 frontend/node_modules/
 frontend/.next/
