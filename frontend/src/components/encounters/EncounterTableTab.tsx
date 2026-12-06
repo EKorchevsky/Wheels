@@ -20,6 +20,7 @@ import {
   TableOut,
   TableSummary,
   TableType,
+  Tier,
 } from "@/types/encounters";
 import AutofillPanel, { DEFAULT_PARAMS } from "./AutofillPanel";
 import EntryEditorModal from "./EntryEditorModal";
@@ -52,7 +53,19 @@ interface TableFormValues {
   environment: string | null;
   party_size: number;
   party_level: number;
+  tier: Tier | null;
   notes: string | null;
+}
+
+const TIER_OPTIONS: [Tier, string][] = [
+  [1, "1 тир (1–4 ур.)"],
+  [2, "2 тир (5–10 ур.)"],
+  [3, "3 тир (11–16 ур.)"],
+  [4, "4 тир (17–20 ур.)"],
+];
+
+function tierLabel(tier: Tier): string {
+  return TIER_OPTIONS.find(([value]) => value === tier)?.[1] ?? `${tier} тир`;
 }
 
 function TableForm({
@@ -107,15 +120,46 @@ function TableForm({
           ))}
         </select>
       </label>
+      <div className="space-y-1">
+        <span>Режим расчёта</span>
+        <div className="flex gap-1" role="radiogroup" aria-label="Режим расчёта">
+          {([["party", "Под партию"], ["tier", "По тиру"]] as const).map(([mode, label]) => {
+            const active = (mode === "tier") === (values.tier != null);
+            return (
+              <button
+                key={mode}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                onClick={() => patch({ tier: mode === "tier" ? (values.tier ?? 1) : null })}
+                className={`${active ? BTN_PRIMARY : BTN} flex-1 justify-center`}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
       <div className="grid grid-cols-2 gap-2">
         <label className="space-y-1">
           <span>Размер партии</span>
           <input type="number" required min={1} max={12} value={values.party_size || ""} onChange={(e) => patch({ party_size: Number(e.target.value) })} className={INPUT} />
         </label>
-        <label className="space-y-1">
-          <span>Уровень партии</span>
-          <input type="number" required min={1} max={20} value={values.party_level || ""} onChange={(e) => patch({ party_level: Number(e.target.value) })} className={INPUT} />
-        </label>
+        {values.tier == null ? (
+          <label className="space-y-1">
+            <span>Уровень партии</span>
+            <input type="number" required min={1} max={20} value={values.party_level || ""} onChange={(e) => patch({ party_level: Number(e.target.value) })} className={INPUT} />
+          </label>
+        ) : (
+          <label className="space-y-1">
+            <span>Тир</span>
+            <select value={values.tier} onChange={(e) => patch({ tier: Number(e.target.value) as Tier })} className={INPUT}>
+              {TIER_OPTIONS.map(([value, label]) => (
+                <option key={value} value={value}>{label}</option>
+              ))}
+            </select>
+          </label>
+        )}
       </div>
       <label className="block space-y-1">
         <span>Заметки</span>
@@ -342,7 +386,9 @@ function TableWorkspace({
             <p className="text-xs text-zinc-400">
               {TABLE_TYPE_LABELS[table.table_type]} ·{" "}
               {table.environment ? biomeLabel(table.environment) : "любой биом"} · партия{" "}
-              {table.party_size} × {table.party_level} ур.
+              {table.tier != null
+                ? `${table.party_size} · ${tierLabel(table.tier)}`
+                : `${table.party_size} × ${table.party_level} ур.`}
             </p>
             <p className="text-xs text-zinc-500 font-mono">
               XP-бюджет: низкая {table.budget.low} · средняя {table.budget.moderate} · высокая{" "}
@@ -351,7 +397,7 @@ function TableWorkspace({
             {table.notes && <p className="text-xs text-zinc-500 whitespace-pre-wrap">{table.notes}</p>}
           </div>
           <button type="button" onClick={() => setEditingTable(!editingTable)} aria-expanded={editingTable} className={BTN}>
-            <Settings className="w-3.5 h-3.5" /> Параметры
+            <Settings className="w-3.5 h-3.5" /> Настройки таблицы
           </button>
         </div>
         {editingTable && (
@@ -362,10 +408,10 @@ function TableWorkspace({
             withType={false}
             submitLabel="Сохранить"
             onCancel={() => setEditingTable(false)}
-            onSubmit={({ name, environment, party_size, party_level, notes }) =>
+            onSubmit={({ name, environment, party_size, party_level, tier, notes }) =>
               mutate(async () => {
                 setTable(
-                  await updateTable(tableId, { name, environment, party_size, party_level, notes }),
+                  await updateTable(tableId, { name, environment, party_size, party_level, tier, notes }),
                 );
                 setEditingTable(false);
                 await onChanged();
@@ -377,6 +423,7 @@ function TableWorkspace({
 
       <AutofillPanel
         tableId={tableId}
+        tableTier={table.tier}
         params={params}
         onChange={setParams}
         tableType={table.table_type}
@@ -466,6 +513,7 @@ const NEW_TABLE: TableFormValues = {
   environment: null,
   party_size: 4,
   party_level: 1,
+  tier: null,
   notes: null,
 };
 

@@ -452,23 +452,25 @@ def evaluate(items: list, party_size: int, party_level: int) -> dict:
 # =========================================================================
 
 
-# Диапазоны уровней тиров D&D 5e
+# Диапазоны уровней тиров D&D 5e и опорные уровни их середины
 TIER_LEVEL_RANGES = {1: (1, 4), 2: (5, 10), 3: (11, 16), 4: (17, 20)}
+TIER_MID_LEVEL = {1: 2, 2: 7, 3: 13, 4: 18}
 
 
-def tier_level(tier: int, difficulty: Optional[str], rng: random.Random) -> int:
-    """Целевой уровень слота внутри тира.
+def table_level(table) -> int:
+    """Уровень для бюджета и оценки: середина тира или уровень партии."""
+    return TIER_MID_LEVEL[table.tier] if table.tier else table.party_level
 
-    Low — нижняя половина диапазона, Moderate — весь диапазон,
-    High — верхняя половина: так в таблице есть и слабые, и опасные столкновения.
-    """
+
+def effective_tier(table, params) -> Optional[int]:
+    return params.tier or table.tier
+
+
+def tier_level(tier: int, rng: random.Random) -> int:
+    """Целевой уровень слота по колоколу: пик в середине тира, хвосты — min и max."""
     low, high = TIER_LEVEL_RANGES[tier]
-    levels = list(range(low, high + 1))
-    if difficulty == "low":
-        levels = levels[: (len(levels) + 1) // 2]
-    elif difficulty == "high":
-        levels = levels[len(levels) // 2:]
-    return rng.choice(levels)
+    level = round(rng.triangular(low, high, TIER_MID_LEVEL[tier]))
+    return max(low, min(high, level))
 
 
 @dataclass
@@ -1115,9 +1117,9 @@ class Generator:
         self.params = params
         self.rng = rng or random.Random()
         self.party_size = table.party_size
-        self.party_level = table.party_level
+        self.party_level = table_level(table)
         self.environment = normalize_environment(params.environment or table.environment)
-        self.budget = party_budget(table.party_size, table.party_level)
+        self.budget = party_budget(table.party_size, self.party_level)
         self.monsters = [
             m
             for m in db.query(models.Monster).order_by(models.Monster.id).all()
@@ -1225,6 +1227,7 @@ def _apply_picks(entry: models.EncounterEntry, archetype: str, picks: List[Pick]
 def autofill_table(db: Session, table: models.EncounterTable, params, rng=None) -> List[str]:
     """Перегенерирует незаблокированные строки. Коммит делает вызывающий код."""
     generator = Generator(db, table, params, rng)
+    tier = effective_tier(table, params)
     locked = [e for e in table.entries if e.is_locked]
     for entry in locked:
         if entry.monsters:
@@ -1258,8 +1261,8 @@ def autofill_table(db: Session, table: models.EncounterTable, params, rng=None) 
             situations=[],
         )
         if slot.difficulty:
-            if params.tier:
-                slot.level = tier_level(params.tier, slot.difficulty, generator.rng)
+            if tier:
+                slot.level = tier_level(tier, generator.rng)
             archetype, picks, notes = generator.build(slot, i in anchored)
             warnings.extend(notes)
             if picks:
@@ -1290,8 +1293,9 @@ def reroll_entry(db: Session, entry: models.EncounterEntry, params, rng=None) ->
 
     previous = entry.monsters[0].monster_id if entry.monsters else None
     slot = Slot(entry.roll_min, entry.roll_max, difficulty, rare)
-    if params.tier:
-        slot.level = tier_level(params.tier, difficulty, generator.rng)
+    tier = effective_tier(table, params)
+    if tier:
+        slot.level = tier_level(tier, generator.rng)
     archetype, picks, warnings = generator.build(slot, anchored)
     if not picks:
         raise ValueError(warnings[0])
@@ -1307,9 +1311,10 @@ def reroll_entry(db: Session, entry: models.EncounterEntry, params, rng=None) ->
 def pool_preview(db: Session, table: models.EncounterTable, params) -> dict:
     """Сколько уникальных (по имени) монстров проходит фильтры, уровень и правила биомов."""
     environment = normalize_environment(params.environment or table.environment)
-    if params.tier:
+    tier = effective_tier(table, params)
+    if tier:
         # Весь диапазон тира: нижняя граница XP — по min_lvl, верхняя и CR — по max_lvl
-        low_level, high_level = TIER_LEVEL_RANGES[params.tier]
+        low_level, high_level = TIER_LEVEL_RANGES[tier]
     else:
         low_level = high_level = table.party_level
     budget = party_budget(table.party_size, high_level)
@@ -1323,7 +1328,7 @@ def pool_preview(db: Session, table: models.EncounterTable, params) -> dict:
     by_difficulty = {}
     for difficulty in data.DIFFICULTIES:
         cap = high_level + (2 if difficulty == "high" else 0)
-        min_xp = 0 if params.allow_horde or not params.tier else low_budget[difficulty] * data.MIN_XP_SHARE_PER_MONSTER
+        min_xp = 0 if params.allow_horde or not tier else low_budget[difficulty] * data.MIN_XP_SHARE_PER_MONSTER
         legendary_ok = difficulty == "high" and params.allow_legendary
         adjacent_ok = params.include_adjacent and (
             difficulty == "high"
@@ -1447,13 +1452,13 @@ def roll_table(table: models.EncounterTable, attitude_preset: str = "1d12", rng=
     ]
     result["total_xp"] = sum(each * count for _, count, each in rolled)
     result["difficulty"] = classify_xp(
-        result["total_xp"], party_budget(table.party_size, table.party_level)
+        result["total_xp"], party_budget(table.party_size, table_level(table))
     )
     # Предупреждения — по фактически выпавшему количеству
     result["warnings"] = evaluate(
         [(link.monster, str(count), link.in_lair) for link, count, _ in rolled if count],
         table.party_size,
-        table.party_level,
+        table_level(table),
     )["warnings"]
     result["attitude_roll"], result["attitude"] = roll_attitude(attitude_preset, rng)
     result["personality"] = rng.choice(data.MONSTER_PERSONALITIES)

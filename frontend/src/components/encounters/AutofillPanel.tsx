@@ -59,14 +59,6 @@ export const DEFAULT_PARAMS: GenerationParams = {
   use_dice_counts: true,
 };
 
-const TIER_OPTIONS: [string, string][] = [
-  ["", "По уровню партии"],
-  ["1", "1 тир (1–4 ур.)"],
-  ["2", "2 тир (5–10 ур.)"],
-  ["3", "3 тир (11–16 ур.)"],
-  ["4", "4 тир (17–20 ур.)"],
-];
-
 const MISC_FALLBACK: [string, string][] = [
   ["MA", "Ближние атаки"], ["RA", "Дальние атаки"], ["RCH", "Досягаемость"], ["THW", "Метательное"],
 ];
@@ -79,18 +71,27 @@ const SENSE_KEYS = [
 const FACTION_KEYS = ["creature_tags", "treasure"];
 
 /** Живой счётчик пула: debounce 300 мс, устаревшие ответы отбрасываются. */
-function PoolCounter({ tableId, params }: { tableId: number; params: GenerationParams }) {
+function PoolCounter({
+  tableId,
+  tableTier,
+  params,
+}: {
+  tableId: number;
+  tableTier: Tier | null | undefined;
+  params: GenerationParams;
+}) {
   const [state, setState] = useState<{
     key: string;
     data: PoolPreviewResponse | null;
     error: string | null;
   } | null>(null);
-  const key = JSON.stringify(params);
+  // Тир берётся сервером из таблицы, поэтому его смена должна пересчитывать пул
+  const key = `${tableTier ?? ""}|${JSON.stringify(params)}`;
 
   useEffect(() => {
     let cancelled = false;
     const timer = setTimeout(() => {
-      fetchPoolPreview(tableId, JSON.parse(key) as GenerationParams)
+      fetchPoolPreview(tableId, JSON.parse(key.slice(key.indexOf("|") + 1)) as GenerationParams)
         .then((data) => {
           if (!cancelled) setState({ key, data, error: null });
         })
@@ -128,6 +129,7 @@ function PoolCounter({ tableId, params }: { tableId: number; params: GenerationP
 
 export default function AutofillPanel({
   tableId,
+  tableTier,
   params,
   onChange,
   tableType,
@@ -137,6 +139,7 @@ export default function AutofillPanel({
   onAutofill,
 }: {
   tableId: number;
+  tableTier: Tier | null | undefined;
   params: GenerationParams;
   onChange: (params: GenerationParams) => void;
   tableType: TableType;
@@ -179,9 +182,9 @@ export default function AutofillPanel({
     difficulty: tableType === "single" ? (params.difficulty ?? "moderate") : null,
   };
   const basicCount =
-    countSelected(params, ["tier", "anchor_types", "creature_types", "sizes", "sources", "alignments", "exclude_alignments"]) +
-    (params.environment ? 1 : 0) +
-    (params.hexcrawl_danger !== DEFAULT_PARAMS.hexcrawl_danger ? 1 : 0) +
+    countSelected(params, ["anchor_types", "creature_types", "sizes", "sources", "alignments", "exclude_alignments"]) +
+    (params.environment != null ? 1 : 0) +
+    (tableType === "hexcrawl_2d6" && params.hexcrawl_danger !== DEFAULT_PARAMS.hexcrawl_danger ? 1 : 0) +
     flags.filter(([key]) => Boolean(params[key]) !== Boolean(DEFAULT_PARAMS[key])).length;
 
   return (
@@ -192,7 +195,7 @@ export default function AutofillPanel({
           Параметры генерации
         </button>
         <div className="flex flex-wrap items-center gap-3">
-          <PoolCounter tableId={tableId} params={effective} />
+          <PoolCounter tableId={tableId} tableTier={tableTier} params={effective} />
           <button type="button" onClick={onAutofill} disabled={busy} className={BTN_PRIMARY}>
             <Wand2 className="w-4 h-4" /> Автозаполнить таблицу
           </button>
@@ -204,7 +207,7 @@ export default function AutofillPanel({
           <Accordion title="Базовые" count={basicCount} defaultOpen>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-zinc-400">
               <label className="space-y-1">
-                <span>Биом</span>
+                <span>Переопределить биом</span>
                 <select
                   value={params.environment ?? ""}
                   onChange={(e) => patch({ environment: e.target.value || null })}
@@ -215,18 +218,6 @@ export default function AutofillPanel({
                   </option>
                   {biomeOptions(filters).map((b) => (
                     <option key={b} value={b}>{biomeLabel(b)}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="space-y-1">
-                <span>Режим уровня</span>
-                <select
-                  value={params.tier ?? ""}
-                  onChange={(e) => patch({ tier: e.target.value ? (Number(e.target.value) as Tier) : null })}
-                  className={INPUT}
-                >
-                  {TIER_OPTIONS.map(([value, label]) => (
-                    <option key={value} value={value}>{label}</option>
                   ))}
                 </select>
               </label>

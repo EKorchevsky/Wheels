@@ -167,6 +167,7 @@ class TableCreate(BaseModel):
     environment: Optional[str] = Field(None, max_length=50)
     party_size: int = Field(4, ge=1, le=12)
     party_level: int = Field(1, ge=1, le=20)
+    tier: Optional[int] = Field(default=None, ge=1, le=4)
     notes: Optional[str] = None
 
     @model_validator(mode="after")
@@ -184,6 +185,7 @@ class TableUpdate(BaseModel):
     environment: Optional[str] = Field(None, max_length=50)
     party_size: Optional[int] = Field(None, ge=1, le=12)
     party_level: Optional[int] = Field(None, ge=1, le=20)
+    tier: Optional[int] = Field(default=None, ge=1, le=4)  # null — режим «под партию»
     notes: Optional[str] = None
 
     @model_validator(mode="after")
@@ -238,6 +240,7 @@ class TableSummary(BaseModel):
     environment: Optional[str]
     party_size: int
     party_level: int
+    tier: Optional[int] = Field(default=None, ge=1, le=4)
     notes: Optional[str]
     created_at: datetime
     entry_count: int
@@ -262,7 +265,7 @@ class GenerationParams(BaseModel):
     include_adjacent: bool = True
     hexcrawl_danger: Literal["normal", "dangerous"] = "normal"
     difficulty: Optional[Difficulty] = None  # для single и reroll
-    # Тир D&D 5e: 1 [1–4], 2 [5–10], 3 [11–16], 4 [17–20]; None — по уровню партии
+    # Явный тир (перекрывает table.tier): 1 [1–4], 2 [5–10], 3 [11–16], 4 [17–20]; None — брать из таблицы
     tier: Optional[int] = Field(default=None, ge=1, le=4)
     creature_types: Optional[List[str]] = None
     anchor_types: Optional[List[str]] = None

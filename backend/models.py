@@ -142,6 +142,7 @@ class EncounterTable(Base):
     environment = Column(String, nullable=True)
     party_size = Column(Integer, nullable=False, default=4)
     party_level = Column(Integer, nullable=False, default=1)
+    tier = Column(Integer, nullable=True)  # None — под партию, 1–4 — по тиру
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

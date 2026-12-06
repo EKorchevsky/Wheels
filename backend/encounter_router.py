@@ -87,7 +87,7 @@ def _entry_out(entry: models.EncounterEntry, table: models.EncounterTable) -> di
     result = services.evaluate(
         [(m.monster, m.count_formula, m.in_lair) for m in entry.monsters],
         table.party_size,
-        table.party_level,
+        services.table_level(table),
     )
     warnings = list(result["warnings"])
     if not entry.is_empty and not entry.monsters:
@@ -124,7 +124,7 @@ def _entry_out(entry: models.EncounterEntry, table: models.EncounterTable) -> di
 def _table_summary(table: models.EncounterTable) -> dict:
     fields = (
         "id", "name", "table_type", "dice_formula", "environment", "party_size",
-        "party_level", "notes", "created_at",
+        "party_level", "tier", "notes", "created_at",
     )
     return {**{name: getattr(table, name) for name in fields}, "entry_count": len(table.entries)}
 
@@ -149,7 +149,7 @@ def _table_warnings(table: models.EncounterTable) -> List[str]:
 def _table_out(table: models.EncounterTable) -> dict:
     return {
         **_table_summary(table),
-        "budget": services.party_budget(table.party_size, table.party_level),
+        "budget": services.party_budget(table.party_size, services.table_level(table)),
         "entries": [_entry_out(entry, table) for entry in table.entries],
         "warnings": _table_warnings(table),
     }

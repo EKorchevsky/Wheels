@@ -145,6 +145,7 @@ export interface TableCreate {
   environment?: string | null;
   party_size?: number;
   party_level?: number;
+  tier?: Tier | null;
   notes?: string | null;
 }
 
@@ -154,6 +155,7 @@ export interface TableUpdate {
   environment?: string | null;
   party_size?: number;
   party_level?: number;
+  tier?: Tier | null;
   notes?: string | null;
 }
 
@@ -206,6 +208,7 @@ export interface TableSummary {
   environment: string | null;
   party_size: number;
   party_level: number;
+  tier: Tier | null;
   notes: string | null;
   created_at: string;
   entry_count: number;
