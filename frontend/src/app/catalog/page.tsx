@@ -1,20 +1,131 @@
 "use client";
-import React, { useState, useEffect, useRef } from "react";
-import { Taxonomy } from "@/types";
-import { 
-  fetchTaxonomy, 
-  createItem, 
-  fetchAllItems, 
+
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Check,
+  Database,
+  Download,
+  Edit3,
+  ExternalLink,
+  Plus,
+  Search,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import { CatalogItem, Taxonomy } from "@/types";
+import {
+  createItem,
+  deleteCatalogItem,
+  exportCatalogJson,
   fetchItemsPaginated,
-  exportCatalogJson, 
+  fetchTaxonomy,
   importCatalogJson,
   updateCatalogItem,
-  deleteCatalogItem
 } from "@/lib/api";
-import { Database, Plus, Search, Download, Upload, Trash2, Edit3, X, Check, ArrowUpDown, ArrowUp, ArrowDown, ExternalLink } from "lucide-react";
+
+type SortField = "name" | "category" | "rarity" | "base_price";
+
+function getErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : "Неизвестная ошибка";
+}
+
+function toggleSubCategoryValue(currentStr: string, item: string): string {
+  const list = currentStr
+    ? currentStr
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  const next = list.includes(item) ? list.filter((s) => s !== item) : [...list, item];
+  return next.join(", ");
+}
+
+interface SubCategorySelectorProps {
+  category: string;
+  isTemplate: boolean;
+  value: string;
+  options: string[];
+  onChange: (nextValue: string) => void;
+}
+
+function SubCategorySelector({
+  category,
+  isTemplate,
+  value,
+  options,
+  onChange,
+}: SubCategorySelectorProps) {
+  if (category === "Щит" || options.length === 0) {
+    return null;
+  }
+
+  const selectedList = value
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  return (
+    <div>
+      <div className="flex items-center justify-between mb-1">
+        <label className="block text-zinc-400">
+          {isTemplate ? "Базы шаблона (кликни для выбора)" : `Базовый тип (${category})`}
+        </label>
+        {isTemplate && value && (
+          <button
+            type="button"
+            onClick={() => onChange("")}
+            className="text-[10px] text-amber-400 hover:underline cursor-pointer"
+          >
+            Сбросить (любой)
+          </button>
+        )}
+      </div>
+
+      {isTemplate ? (
+        <div className="flex flex-wrap gap-1 p-2 bg-zinc-950 border border-zinc-800 rounded max-h-32 overflow-y-auto">
+          {options.map((sub) => {
+            const selected = selectedList.includes(sub);
+            return (
+              <button
+                type="button"
+                key={sub}
+                onClick={() => onChange(toggleSubCategoryValue(value, sub))}
+                className={`px-2 py-0.5 rounded text-[11px] border transition cursor-pointer ${
+                  selected
+                    ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
+                    : "bg-zinc-900 text-zinc-400 border-zinc-800 hover:border-zinc-700"
+                }`}
+              >
+                {sub}
+              </button>
+            );
+          })}
+        </div>
+      ) : (
+        <select
+          required
+          value={value}
+          onChange={(e) => onChange(e.target.value)}
+          className="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-2 outline-none text-zinc-200"
+        >
+          <option value="">Выберите тип...</option>
+          {options.map((sub) => (
+            <option key={sub} value={sub}>
+              {sub}
+            </option>
+          ))}
+        </select>
+      )}
+    </div>
+  );
+}
 
 export default function CatalogPage() {
-  const [items, setItems] = useState<any[]>([]);
+  const [items, setItems] = useState<CatalogItem[]>([]);
   const [taxonomy, setTaxonomy] = useState<Taxonomy | null>(null);
   const [search, setSearch] = useState("");
   const [filterRarity, setFilterRarity] = useState("Все");
@@ -22,11 +133,14 @@ export default function CatalogPage() {
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [totalCount, setTotalCount] = useState(0);
+  const [sortField, setSortField] = useState<SortField>("name");
+  const [sortAsc, setSortAsc] = useState<boolean>(true);
+
   // Форма добавления
   const [isTemplate, setIsTemplate] = useState(false);
   const [isConsumable, setIsConsumable] = useState(false);
   const [formName, setFormName] = useState("");
-  const [formSourceUrl, setFormSourceUrl] = useState(""); // <-- ДОБАВИТЬ
+  const [formSourceUrl, setFormSourceUrl] = useState("");
   const [formCategory, setFormCategory] = useState("Оружие");
   const [formSubCategory, setFormSubCategory] = useState("");
   const [formRarity, setFormRarity] = useState("Обычный");
@@ -34,9 +148,9 @@ export default function CatalogPage() {
   const [loading, setLoading] = useState(false);
 
   // Модалка редактирования
-  const [editingItem, setEditingItem] = useState<any | null>(null);
+  const [editingItem, setEditingItem] = useState<CatalogItem | null>(null);
   const [editName, setEditName] = useState("");
-  const [editSourceUrl, setEditSourceUrl] = useState(""); // <-- ДОБАВИТЬ
+  const [editSourceUrl, setEditSourceUrl] = useState("");
   const [editPrice, setEditPrice] = useState(50);
   const [editRarity, setEditRarity] = useState("Обычный");
   const [editCategory, setEditCategory] = useState("Оружие");
@@ -45,70 +159,63 @@ export default function CatalogPage() {
   const [editTemplate, setEditTemplate] = useState(false);
   const [editLoading, setEditLoading] = useState(false);
 
+  const [refreshTick, setRefreshTick] = useState(0);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  type SortField = "name" | "category" | "rarity" | "base_price";
-  const [sortField, setSortField] = useState<SortField>("name");
-  const [sortAsc, setSortAsc] = useState<boolean>(true);
+  useEffect(() => {
+    let cancelled = false;
+    fetchTaxonomy()
+      .then((data) => {
+        if (!cancelled) setTaxonomy(data);
+      })
+      .catch((err) => console.error("Ошибка загрузки таксономии:", err));
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-  const rarityWeights: Record<string, number> = {
-    "Обычный": 1,
-    "Необычный": 2,
-    "Редкий": 3,
-    "Очень редкий": 4,
-    "Легендарный": 5,
-    "Артефакт": 6,
-  };
+  useEffect(() => {
+    let cancelled = false;
+    fetchItemsPaginated({
+      page,
+      limit: 20,
+      search,
+      category: filterCategory,
+      rarity: filterRarity,
+      sort_by: sortField,
+      sort_asc: sortAsc,
+    })
+      .then((paginatedData) => {
+        if (cancelled) return;
+        setItems(paginatedData.items || []);
+        setTotalPages(paginatedData.total_pages || 1);
+        setTotalCount(paginatedData.total || 0);
+      })
+      .catch((err) => console.error("Ошибка загрузки каталога:", err));
+    return () => {
+      cancelled = true;
+    };
+  }, [page, search, filterCategory, filterRarity, sortField, sortAsc, refreshTick]);
+
+  const reloadItems = useCallback(() => {
+    setRefreshTick((t) => t + 1);
+  }, []);
 
   function handleSort(field: SortField) {
     if (sortField === field) {
-      setSortAsc(!sortAsc);
+      setSortAsc((prev) => !prev);
     } else {
       setSortField(field);
       setSortAsc(true);
     }
-  }
-
-  useEffect(() => {
-    loadData();
-  }, [page, search, filterCategory, filterRarity, sortField, sortAsc]);
-
-  async function loadData() {
-    try {
-      const [taxData, paginatedData] = await Promise.all([
-        fetchTaxonomy(),
-        fetchItemsPaginated({
-          page,
-          limit: 20,
-          search,
-          category: filterCategory,
-          rarity: filterRarity,
-          sort_by: sortField,
-          sort_asc: sortAsc,
-        }),
-      ]);
-      setTaxonomy(taxData);
-      setItems(paginatedData.items || []);
-      setTotalPages(paginatedData.total_pages || 1);
-      setTotalCount(paginatedData.total || 0);
-    } catch (e) {
-      console.error(e);
-    }
+    setPage(1);
   }
 
   function handleCategoryChange(cat: string) {
     setFormCategory(cat);
     setFormSubCategory("");
-    if (cat === "Зелья" || cat === "Свитки") {
-      setIsConsumable(true);
-    } else {
-      setIsConsumable(false);
-    }
-  }
-  function toggleSubCategory(currentStr: string, item: string): string {
-    const list = currentStr ? currentStr.split(",").map((s) => s.trim()).filter(Boolean) : [];
-    const next = list.includes(item) ? list.filter((s) => s !== item) : [...list, item];
-    return next.join(", ");
+    setIsConsumable(cat === "Зелья" || cat === "Свитки");
   }
 
   async function handleCreateItem(e: React.FormEvent) {
@@ -117,28 +224,28 @@ export default function CatalogPage() {
     try {
       await createItem({
         name: formName,
-        source_url: formSourceUrl.trim() || null, // <-- ДОБАВИТЬ
+        source_url: formSourceUrl.trim() || null,
         category: formCategory,
-        sub_category: formCategory === "Щит" ? null : (formSubCategory.trim() || null),
+        sub_category: formCategory === "Щит" ? null : formSubCategory.trim() || null,
         rarity: formRarity,
         base_price: Number(formPrice),
         is_template: isTemplate,
         is_consumable: isConsumable,
       });
       setFormName("");
-      setFormSourceUrl(""); // <-- СБРОСИТЬ
-      await loadData();
-    } catch (e: any) {
-      alert(`Ошибка добавления:\n${e.message}`);
+      setFormSourceUrl("");
+      reloadItems();
+    } catch (err: unknown) {
+      alert(`Ошибка добавления:\n${getErrorMessage(err)}`);
     } finally {
       setLoading(false);
     }
   }
 
-  function openEditModal(item: any) {
+  function openEditModal(item: CatalogItem) {
     setEditingItem(item);
     setEditName(item.name);
-    setEditSourceUrl(item.source_url || ""); // <-- ДОБАВИТЬ
+    setEditSourceUrl(item.source_url || "");
     setEditPrice(item.base_price);
     setEditRarity(item.rarity);
     setEditCategory(item.category);
@@ -154,32 +261,36 @@ export default function CatalogPage() {
     try {
       await updateCatalogItem(editingItem.id, {
         name: editName,
-        source_url: editSourceUrl.trim() || null, // <-- ДОБАВИТЬ
+        source_url: editSourceUrl.trim() || null,
         base_price: Number(editPrice),
         rarity: editRarity,
         category: editCategory,
-        sub_category: editCategory === "Щит" ? null : (editSubCategory.trim() || null),
+        sub_category: editCategory === "Щит" ? null : editSubCategory.trim() || null,
         is_consumable: editConsumable,
         is_template: editTemplate,
       });
       setEditingItem(null);
-      await loadData();
-    } catch (err: any) {
-      alert(err.message);
+      reloadItems();
+    } catch (err: unknown) {
+      alert(getErrorMessage(err));
     } finally {
       setEditLoading(false);
     }
   }
 
-  async function handleDelete(item: any) {
-    if (!confirm(`Удалить предмет "${item.name}" из каталога?\nОн также исчезнет с полок лавок.`)) {
+  async function handleDelete(item: CatalogItem) {
+    if (
+      !confirm(
+        `Удалить предмет "${item.name}" из каталога?\nОн также исчезнет с полок лавок.`,
+      )
+    ) {
       return;
     }
     try {
       await deleteCatalogItem(item.id);
-      await loadData();
-    } catch (err: any) {
-      alert(err.message);
+      reloadItems();
+    } catch (err: unknown) {
+      alert(getErrorMessage(err));
     }
   }
 
@@ -188,28 +299,28 @@ export default function CatalogPage() {
     if (!file) return;
     try {
       const res = await importCatalogJson(file);
-      alert(`Импорт завершен!\nДобавлено новых: ${res.created}\nПропущено дубликатов: ${res.skipped}`);
-      await loadData();
-    } catch (err: any) {
-      alert(err.message);
+      alert(
+        `Импорт завершен!\nДобавлено новых: ${res.created}\nПропущено дубликатов: ${res.skipped}`,
+      );
+      setPage(1);
+      reloadItems();
+    } catch (err: unknown) {
+      alert(getErrorMessage(err));
     } finally {
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   }
 
-  const hasSubcategories = Boolean(
-    !isTemplate && 
-    formCategory !== "Щит" && 
-    taxonomy?.sub_categories?.[formCategory]?.length
-  );
-
-  const editHasSubcategories = Boolean(
-    !editTemplate && 
-    editCategory !== "Щит" && 
-    taxonomy?.sub_categories?.[editCategory]?.length
-  );
-
-  const filteredItems = items
+  function renderSortIcon(field: SortField) {
+    if (sortField !== field) {
+      return <ArrowUpDown className="w-3 h-3 text-zinc-600" />;
+    }
+    return sortAsc ? (
+      <ArrowUp className="w-3 h-3 text-amber-400" />
+    ) : (
+      <ArrowDown className="w-3 h-3 text-amber-400" />
+    );
+  }
 
   return (
     <main className="p-8 max-w-7xl mx-auto space-y-8 font-sans">
@@ -234,6 +345,7 @@ export default function CatalogPage() {
             className="hidden"
           />
           <button
+            type="button"
             onClick={() => fileInputRef.current?.click()}
             className="bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-zinc-200 px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 transition cursor-pointer"
           >
@@ -241,6 +353,7 @@ export default function CatalogPage() {
             Импорт JSON
           </button>
           <button
+            type="button"
             onClick={() => exportCatalogJson()}
             className="bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-zinc-200 px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 transition cursor-pointer"
           >
@@ -269,6 +382,7 @@ export default function CatalogPage() {
                 className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-2 outline-none focus:border-zinc-600 text-white"
               />
             </div>
+
             <div>
               <label className="block text-zinc-400 mb-1">Ссылка на источник (URL)</label>
               <input
@@ -280,7 +394,6 @@ export default function CatalogPage() {
               />
             </div>
 
-            {/* Чекбоксы: Шаблон и Расходник */}
             <div className="flex flex-col gap-2 pt-1 pb-1">
               <label className="flex items-center gap-2 text-zinc-300 cursor-pointer select-none">
                 <input
@@ -335,66 +448,13 @@ export default function CatalogPage() {
               </div>
             </div>
 
-            {formCategory !== "Щит" && Boolean(taxonomy?.sub_categories?.[formCategory]?.length) &&
-              React.createElement(
-                "div",
-                null,
-                React.createElement(
-                  "div",
-                  { className: "flex items-center justify-between mb-1" },
-                  React.createElement(
-                    "label",
-                    { className: "block text-zinc-400" },
-                    isTemplate ? "Базы шаблона (кликни для выбора)" : `Базовый тип (${formCategory})`
-                  ),
-                  isTemplate && formSubCategory
-                    ? React.createElement(
-                        "button",
-                        {
-                          type: "button",
-                          onClick: () => setFormSubCategory(""),
-                          className: "text-[10px] text-amber-400 hover:underline cursor-pointer",
-                        },
-                        "Сбросить (любой)"
-                      )
-                    : null
-                ),
-                isTemplate
-                  ? React.createElement(
-                      "div",
-                      { className: "flex flex-wrap gap-1 p-2 bg-zinc-950 border border-zinc-800 rounded max-h-32 overflow-y-auto" },
-                      taxonomy?.sub_categories[formCategory]?.map((sub) => {
-                        const selected = formSubCategory.split(",").map((s) => s.trim()).includes(sub);
-                        return React.createElement(
-                          "button",
-                          {
-                            type: "button",
-                            key: sub,
-                            onClick: () => setFormSubCategory(toggleSubCategory(formSubCategory, sub)),
-                            className:
-                              "px-2 py-0.5 rounded text-[11px] border transition cursor-pointer " +
-                              (selected
-                                ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
-                                : "bg-zinc-900 text-zinc-400 border-zinc-800 hover:border-zinc-700"),
-                          },
-                          sub
-                        );
-                      })
-                    )
-                  : React.createElement(
-                      "select",
-                      {
-                        required: true,
-                        value: formSubCategory,
-                        onChange: (e) => setFormSubCategory((e.target as HTMLSelectElement).value),
-                        className: "w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-2 outline-none text-zinc-200",
-                      },
-                      React.createElement("option", { value: "" }, "Выберите тип..."),
-                      taxonomy?.sub_categories[formCategory]?.map((sub) =>
-                        React.createElement("option", { key: sub, value: sub }, sub)
-                      )
-                    )
-              )}
+            <SubCategorySelector
+              category={formCategory}
+              isTemplate={isTemplate}
+              value={formSubCategory}
+              options={taxonomy?.sub_categories?.[formCategory] || []}
+              onChange={setFormSubCategory}
+            />
 
             <div>
               <label className="block text-zinc-400 mb-1">Базовая цена (зм)</label>
@@ -411,14 +471,14 @@ export default function CatalogPage() {
             <button
               type="submit"
               disabled={loading}
-              className="w-full bg-zinc-100 hover:bg-white text-zinc-950 font-medium py-2 rounded-lg transition mt-2 cursor-pointer"
+              className="w-full bg-zinc-100 hover:bg-white text-zinc-950 font-medium py-2 rounded-lg transition mt-2 cursor-pointer disabled:opacity-50"
             >
               {loading ? "Сохранение..." : "Записать в каталог"}
             </button>
           </form>
         </div>
 
-        {/* Таблица */}
+        {/* Таблица предметов и пагинация */}
         <div className="lg:col-span-2 space-y-4">
           <div className="flex flex-wrap gap-2">
             <div className="relative flex-1 min-w-[200px]">
@@ -427,14 +487,20 @@ export default function CatalogPage() {
                 type="text"
                 placeholder="Поиск по названию..."
                 value={search}
-                onChange={(e) => setSearch(e.target.value)}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setPage(1);
+                }}
                 className="w-full bg-zinc-900 border border-zinc-800 rounded-xl pl-9 pr-3 py-2 text-xs outline-none text-white"
               />
             </div>
 
             <select
               value={filterCategory}
-              onChange={(e) => setFilterCategory(e.target.value)}
+              onChange={(e) => {
+                setFilterCategory(e.target.value);
+                setPage(1);
+              }}
               className="bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs outline-none text-zinc-300 cursor-pointer"
             >
               <option value="Все">Все категории</option>
@@ -447,7 +513,10 @@ export default function CatalogPage() {
 
             <select
               value={filterRarity}
-              onChange={(e) => setFilterRarity(e.target.value)}
+              onChange={(e) => {
+                setFilterRarity(e.target.value);
+                setPage(1);
+              }}
               className="bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs outline-none text-zinc-300 cursor-pointer"
             >
               <option value="Все">Вся редкость</option>
@@ -463,61 +532,45 @@ export default function CatalogPage() {
             <table className="w-full text-left text-xs text-zinc-300">
               <thead className="bg-zinc-900 border-b border-zinc-800 text-zinc-400 uppercase font-mono text-[10px]">
                 <tr>
-                  <th 
+                  <th
                     onClick={() => handleSort("name")}
                     className="p-3 cursor-pointer select-none hover:text-white transition"
                   >
                     <div className="flex items-center gap-1.5">
                       <span>Название</span>
-                      {sortField === "name" ? (
-                        sortAsc ? <ArrowUp className="w-3 h-3 text-amber-400" /> : <ArrowDown className="w-3 h-3 text-amber-400" />
-                      ) : (
-                        <ArrowUpDown className="w-3 h-3 text-zinc-600" />
-                      )}
+                      {renderSortIcon("name")}
                     </div>
                   </th>
 
-                  <th 
+                  <th
                     onClick={() => handleSort("category")}
                     className="p-3 cursor-pointer select-none hover:text-white transition"
                   >
                     <div className="flex items-center gap-1.5">
                       <span>Категория</span>
-                      {sortField === "category" ? (
-                        sortAsc ? <ArrowUp className="w-3 h-3 text-amber-400" /> : <ArrowDown className="w-3 h-3 text-amber-400" />
-                      ) : (
-                        <ArrowUpDown className="w-3 h-3 text-zinc-600" />
-                      )}
+                      {renderSortIcon("category")}
                     </div>
                   </th>
 
                   <th className="p-3">Свойства</th>
 
-                  <th 
+                  <th
                     onClick={() => handleSort("rarity")}
                     className="p-3 cursor-pointer select-none hover:text-white transition"
                   >
                     <div className="flex items-center gap-1.5">
                       <span>Редкость</span>
-                      {sortField === "rarity" ? (
-                        sortAsc ? <ArrowUp className="w-3 h-3 text-amber-400" /> : <ArrowDown className="w-3 h-3 text-amber-400" />
-                      ) : (
-                        <ArrowUpDown className="w-3 h-3 text-zinc-600" />
-                      )}
+                      {renderSortIcon("rarity")}
                     </div>
                   </th>
 
-                  <th 
+                  <th
                     onClick={() => handleSort("base_price")}
                     className="p-3 cursor-pointer select-none hover:text-white transition"
                   >
                     <div className="flex items-center gap-1.5">
                       <span>Базовая цена</span>
-                      {sortField === "base_price" ? (
-                        sortAsc ? <ArrowUp className="w-3 h-3 text-amber-400" /> : <ArrowDown className="w-3 h-3 text-amber-400" />
-                      ) : (
-                        <ArrowUpDown className="w-3 h-3 text-zinc-600" />
-                      )}
+                      {renderSortIcon("base_price")}
                     </div>
                   </th>
 
@@ -525,7 +578,7 @@ export default function CatalogPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-zinc-800/60 font-sans">
-                {filteredItems.map((item) => (
+                {items.map((item) => (
                   <tr key={item.id} className="hover:bg-zinc-900/60 transition">
                     <td className="p-3 font-medium text-white">
                       <div className="flex items-center gap-1.5">
@@ -568,6 +621,7 @@ export default function CatalogPage() {
                     <td className="p-3 font-mono text-amber-400">{item.base_price} зм</td>
                     <td className="p-3 text-right space-x-2">
                       <button
+                        type="button"
                         onClick={() => openEditModal(item)}
                         className="text-zinc-400 hover:text-white transition p-1 cursor-pointer"
                         title="Редактировать"
@@ -575,6 +629,7 @@ export default function CatalogPage() {
                         <Edit3 className="w-3.5 h-3.5" />
                       </button>
                       <button
+                        type="button"
                         onClick={() => handleDelete(item)}
                         className="text-zinc-500 hover:text-red-400 transition p-1 cursor-pointer"
                         title="Удалить предмет"
@@ -586,54 +641,41 @@ export default function CatalogPage() {
                 ))}
               </tbody>
             </table>
+
+            {/* Пагинация */}
+            <div className="flex items-center justify-between p-3 border-t border-zinc-800 bg-zinc-900/60 text-xs text-zinc-400 font-sans">
+              <span>
+                Всего предметов: <strong className="text-zinc-200">{totalCount}</strong>
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={page <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="px-3 py-1 bg-zinc-950 border border-zinc-800 rounded hover:bg-zinc-800 text-zinc-300 disabled:opacity-30 disabled:pointer-events-none cursor-pointer transition"
+                >
+                  Назад
+                </button>
+                <span className="font-mono text-zinc-300 px-2">
+                  {page} / {totalPages || 1}
+                </span>
+                <button
+                  type="button"
+                  disabled={page >= totalPages}
+                  onClick={() => setPage((p) => p + 1)}
+                  className="px-3 py-1 bg-zinc-950 border border-zinc-800 rounded hover:bg-zinc-800 text-zinc-300 disabled:opacity-30 disabled:pointer-events-none cursor-pointer transition"
+                >
+                  Вперед
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
-      {React.createElement(
-              "div",
-              { className: "flex items-center justify-between p-3 border-t border-zinc-800 bg-zinc-900/60 text-xs text-zinc-400 font-sans" },
-              React.createElement(
-                "span",
-                null,
-                "Всего предметов: ",
-                React.createElement("strong", { className: "text-zinc-200" }, totalCount)
-              ),
-              React.createElement(
-                "div",
-                { className: "flex items-center gap-2" },
-                React.createElement(
-                  "button",
-                  {
-                    type: "button",
-                    disabled: page <= 1,
-                    onClick: () => setPage((p) => Math.max(1, p - 1)),
-                    className: "px-3 py-1 bg-zinc-950 border border-zinc-800 rounded hover:bg-zinc-800 text-zinc-300 disabled:opacity-30 disabled:pointer-events-none cursor-pointer transition",
-                  },
-                  "Назад"
-                ),
-                React.createElement(
-                  "span",
-                  { className: "font-mono text-zinc-300 px-2" },
-                  page + " / " + (totalPages || 1)
-                ),
-                React.createElement(
-                  "button",
-                  {
-                    type: "button",
-                    disabled: page >= totalPages,
-                    onClick: () => setPage((p) => p + 1),
-                    className: "px-3 py-1 bg-zinc-950 border border-zinc-800 rounded hover:bg-zinc-800 text-zinc-300 disabled:opacity-30 disabled:pointer-events-none cursor-pointer transition",
-                  },
-                  "Вперед"
-                )
-              )
-            )}
+
       {/* Модалка редактирования предмета */}
       {editingItem && (
-        <div 
-          className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
-          style={{ zIndex: 99999 }}
-        >
+        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
           <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-lg p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
               <h3 className="text-base font-semibold text-white flex items-center gap-2">
@@ -643,11 +685,12 @@ export default function CatalogPage() {
               <button
                 type="button"
                 onClick={() => setEditingItem(null)}
-                className="text-zinc-500 hover:text-zinc-300"
+                className="text-zinc-500 hover:text-zinc-300 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
+
             <form onSubmit={handleSaveEdit} className="space-y-3 text-xs">
               <div>
                 <label className="block text-zinc-400 mb-1">Название</label>
@@ -659,6 +702,7 @@ export default function CatalogPage() {
                   className="w-full bg-zinc-950 border border-zinc-800 rounded px-3 py-2 outline-none text-white"
                 />
               </div>
+
               <div>
                 <label className="block text-zinc-400 mb-1">Ссылка на источник (URL)</label>
                 <input
@@ -682,7 +726,9 @@ export default function CatalogPage() {
                     className="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-2 outline-none text-zinc-200"
                   >
                     {taxonomy?.categories?.map((c) => (
-                      <option key={c} value={c}>{c}</option>
+                      <option key={c} value={c}>
+                        {c}
+                      </option>
                     ))}
                   </select>
                 </div>
@@ -695,72 +741,21 @@ export default function CatalogPage() {
                     className="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-2 outline-none text-zinc-200"
                   >
                     {taxonomy?.rarities?.map((r) => (
-                      <option key={r} value={r}>{r}</option>
+                      <option key={r} value={r}>
+                        {r}
+                      </option>
                     ))}
                   </select>
                 </div>
               </div>
-              
-              {editCategory !== "Щит" && Boolean(taxonomy?.sub_categories?.[editCategory]?.length) &&
-                React.createElement(
-                  "div",
-                  null,
-                  React.createElement(
-                    "div",
-                    { className: "flex items-center justify-between mb-1" },
-                    React.createElement(
-                      "label",
-                      { className: "block text-zinc-400" },
-                      editTemplate ? "Базы шаблона (кликни для выбора)" : `Базовый тип (${editCategory})`
-                    ),
-                    editTemplate && editSubCategory
-                      ? React.createElement(
-                          "button",
-                          {
-                            type: "button",
-                            onClick: () => setEditSubCategory(""),
-                            className: "text-[10px] text-amber-400 hover:underline cursor-pointer",
-                          },
-                          "Сбросить (любой)"
-                        )
-                      : null
-                  ),
-                  editTemplate
-                    ? React.createElement(
-                        "div",
-                        { className: "flex flex-wrap gap-1 p-2 bg-zinc-950 border border-zinc-800 rounded max-h-32 overflow-y-auto" },
-                        taxonomy?.sub_categories[editCategory]?.map((sub) => {
-                          const selected = editSubCategory.split(",").map((s) => s.trim()).includes(sub);
-                          return React.createElement(
-                            "button",
-                            {
-                              type: "button",
-                              key: sub,
-                              onClick: () => setEditSubCategory(toggleSubCategory(editSubCategory, sub)),
-                              className:
-                                "px-2 py-0.5 rounded text-[11px] border transition cursor-pointer " +
-                                (selected
-                                  ? "bg-amber-500/20 text-amber-300 border-amber-500/40"
-                                  : "bg-zinc-900 text-zinc-400 border-zinc-800 hover:border-zinc-700"),
-                            },
-                            sub
-                          );
-                        })
-                      )
-                    : React.createElement(
-                        "select",
-                        {
-                          required: true,
-                          value: editSubCategory,
-                          onChange: (e) => setEditSubCategory((e.target as HTMLSelectElement).value),
-                          className: "w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-2 outline-none text-zinc-200",
-                        },
-                        React.createElement("option", { value: "" }, "Выберите тип..."),
-                        taxonomy?.sub_categories[editCategory]?.map((sub) =>
-                          React.createElement("option", { key: sub, value: sub }, sub)
-                        )
-                      )
-                )}
+
+              <SubCategorySelector
+                category={editCategory}
+                isTemplate={editTemplate}
+                value={editSubCategory}
+                options={taxonomy?.sub_categories?.[editCategory] || []}
+                onChange={setEditSubCategory}
+              />
 
               <div>
                 <label className="block text-zinc-400 mb-1">Базовая цена (зм)</label>
@@ -800,14 +795,14 @@ export default function CatalogPage() {
                 <button
                   type="button"
                   onClick={() => setEditingItem(null)}
-                  className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 px-4 py-2 rounded-lg transition"
+                  className="bg-zinc-800 hover:bg-zinc-700 text-zinc-300 px-4 py-2 rounded-lg transition cursor-pointer"
                 >
                   Отмена
                 </button>
                 <button
                   type="submit"
                   disabled={editLoading}
-                  className="bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold px-4 py-2 rounded-lg transition flex items-center gap-1.5"
+                  className="bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold px-4 py-2 rounded-lg transition flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   <Check className="w-4 h-4" />
                   {editLoading ? "Сохранение..." : "Сохранить"}

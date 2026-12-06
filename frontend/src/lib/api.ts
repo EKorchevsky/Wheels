@@ -1,30 +1,228 @@
-import { Shop, Taxonomy } from "../types";
+import {
+  CatalogItem,
+  ItemCreatePayload,
+  ItemUpdatePayload,
+  PaginatedItemsResponse,
+  Shop,
+  ShopCreatePayload,
+  ShopShort,
+  SpecialOrder,
+  Taxonomy,
+} from "@/types";
 
 export const API_BASE = "/api";
 
-export async function fetchShop(id: number): Promise<Shop> {
-  const res = await fetch(`${API_BASE}/shops/${id}`, { cache: "no-store" });
-  if (!res.ok) throw new Error("Магазин не найден");
-  return res.json();
+async function parseErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const data = await res.json();
+    if (typeof data?.detail === "string") {
+      return data.detail;
+    }
+    if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
+      return data.detail[0].msg;
+    }
+    if (data?.detail) {
+      return JSON.stringify(data.detail);
+    }
+  } catch {
+    const text = await res.text().catch(() => "");
+    if (text) return text;
+  }
+  return fallback;
 }
 
-export async function nextDay(id: number): Promise<Shop> {
-  const res = await fetch(`${API_BASE}/shops/${id}/next-day`, { method: "POST" });
-  if (!res.ok) throw new Error("Ошибка симуляции следующего дня");
-  return res.json();
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  errorFallback = "Ошибка запроса к серверу",
+): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, options);
+  if (!res.ok) {
+    throw new Error(await parseErrorMessage(res, errorFallback));
+  }
+  return res.json() as Promise<T>;
 }
-export async function deleteInventoryItem(inventoryId: number) {
-  const res = await fetch(`${API_BASE}/inventory/${inventoryId}`, { method: "DELETE" });
-  if (!res.ok) throw new Error("Не удалось удалить товар с витрины");
-  return res.json();
+
+// ---------------------------------------------------------------------------
+// Shops
+// ---------------------------------------------------------------------------
+
+export function fetchShopsList(): Promise<ShopShort[]> {
+  return request<ShopShort[]>("/shops/", { cache: "no-store" }, "Не удалось загрузить список магазинов");
 }
-export interface ShopShort {
-  id: number;
-  name: string;
-  city: string;
+
+export function fetchShop(id: number): Promise<Shop> {
+  return request<Shop>(`/shops/${id}`, { cache: "no-store" }, "Магазин не найден");
 }
-export async function fetchItemsPaginated(params: {
-  
+
+export function createShop(payload: ShopCreatePayload): Promise<Shop> {
+  return request<Shop>(
+    "/shops/",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    "Ошибка создания лавки",
+  );
+}
+
+export function deleteShop(shopId: number): Promise<{ detail: string }> {
+  return request<{ detail: string }>(
+    `/shops/${shopId}`,
+    { method: "DELETE" },
+    "Не удалось удалить магазин",
+  );
+}
+
+export function nextDay(id: number): Promise<Shop> {
+  return request<Shop>(
+    `/shops/${id}/next-day`,
+    { method: "POST" },
+    "Ошибка симуляции следующего дня",
+  );
+}
+
+export function prevDay(id: number): Promise<Shop> {
+  return request<Shop>(
+    `/shops/${id}/prev-day`,
+    { method: "POST" },
+    "Нельзя вернуться дальше стартовой даты",
+  );
+}
+
+export function updatePriceMultiplier(shopId: number, multiplier: number): Promise<Shop> {
+  return request<Shop>(
+    `/shops/${shopId}/price-multiplier`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ price_multiplier: multiplier }),
+    },
+    "Сбой обновления наценки",
+  );
+}
+
+export function toggleShopBlacklist(
+  shopId: number,
+  itemId: number,
+): Promise<{ blacklisted_items: number[] }> {
+  return request<{ blacklisted_items: number[] }>(
+    `/shops/${shopId}/blacklist`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ item_id: itemId }),
+    },
+    "Ошибка изменения черного списка",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Shop Inventory
+// ---------------------------------------------------------------------------
+
+export function addItemToShop(
+  shopId: number,
+  payload: {
+    item_id: number;
+    quantity: number;
+    custom_price?: number;
+    custom_name?: string;
+    custom_sub_category?: string;
+  },
+): Promise<Shop> {
+  return request<Shop>(
+    `/shops/${shopId}/inventory/add`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    "Ошибка добавления предмета в магазин",
+  );
+}
+
+export function sellShopItem(shopId: number, inventoryId: number): Promise<Shop> {
+  return request<Shop>(
+    `/shops/${shopId}/inventory/${inventoryId}/sell`,
+    { method: "POST" },
+    "Ошибка оформления продажи",
+  );
+}
+
+export function updateInventoryItem(
+  inventoryId: number,
+  data: { price?: number; quantity?: number },
+): Promise<unknown> {
+  return request<unknown>(
+    `/inventory/${inventoryId}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    },
+    "Не удалось обновить параметры товара",
+  );
+}
+
+export function deleteInventoryItem(inventoryId: number): Promise<{ detail: string }> {
+  return request<{ detail: string }>(
+    `/inventory/${inventoryId}`,
+    { method: "DELETE" },
+    "Не удалось удалить товар с витрины",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Special Orders
+// ---------------------------------------------------------------------------
+
+export function fetchShopOrders(shopId: number): Promise<SpecialOrder[]> {
+  return request<SpecialOrder[]>(
+    `/shops/${shopId}/orders`,
+    { cache: "no-store" },
+    "Ошибка загрузки заказов",
+  );
+}
+
+export function createSpecialOrder(
+  shopId: number,
+  payload: {
+    item_id: number;
+    customer_name: string;
+    days_to_deliver: number;
+    custom_price?: number;
+  },
+): Promise<{ status: string; order_id: number }> {
+  return request<{ status: string; order_id: number }>(
+    `/shops/${shopId}/orders`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    "Ошибка создания заказа",
+  );
+}
+
+export async function cancelSpecialOrder(shopId: number, orderId: number): Promise<void> {
+  await request<{ status: string }>(
+    `/shops/${shopId}/orders/${orderId}`,
+    { method: "DELETE" },
+    "Ошибка отмены заказа",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Items Catalog
+// ---------------------------------------------------------------------------
+
+export function fetchTaxonomy(): Promise<Taxonomy> {
+  return request<Taxonomy>("/items/meta/taxonomy", {}, "Не удалось загрузить таксономию");
+}
+
+export function fetchItemsPaginated(params: {
   page?: number;
   limit?: number;
   search?: string;
@@ -32,7 +230,7 @@ export async function fetchItemsPaginated(params: {
   rarity?: string;
   sort_by?: string;
   sort_asc?: boolean;
-}) {
+}): Promise<PaginatedItemsResponse> {
   const query = new URLSearchParams();
   if (params.page) query.set("page", params.page.toString());
   if (params.limit) query.set("limit", params.limit.toString());
@@ -42,95 +240,59 @@ export async function fetchItemsPaginated(params: {
   if (params.sort_by) query.set("sort_by", params.sort_by);
   if (params.sort_asc !== undefined) query.set("sort_asc", params.sort_asc.toString());
 
-  const res = await fetch(`/api/items/?${query.toString()}`);
-  if (!res.ok) throw new Error("Ошибка загрузки предметов");
-  return res.json();
+  return request<PaginatedItemsResponse>(
+    `/items/?${query.toString()}`,
+    { cache: "no-store" },
+    "Ошибка загрузки предметов",
+  );
 }
 
-export async function toggleShopBlacklist(shopId: number, itemId: number) {
-  const url = API_BASE + "/shops/" + shopId + "/blacklist";
+export async function fetchAllItems(): Promise<CatalogItem[]> {
+  const data = await request<PaginatedItemsResponse>(
+    "/items/?limit=1000",
+    { cache: "no-store" },
+    "Ошибка загрузки каталога",
+  );
+  return data.items || [];
+}
 
-  const res = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
+export function createItem(data: ItemCreatePayload): Promise<CatalogItem> {
+  return request<CatalogItem>(
+    "/items/",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
     },
-    body: JSON.stringify({ item_id: itemId }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(errText);
-  }
-
-  return res.json();
-}
-export async function deleteShop(shopId: number) {
-  const res = await fetch(`${API_BASE}/shops/${shopId}`, { method: "DELETE" });
-  if (!res.ok) throw new Error("Не удалось удалить магазин");
-  return res.json();
-}
-export async function fetchShopsList(): Promise<ShopShort[]> {
-  const res = await fetch(`${API_BASE}/shops/`, { cache: "no-store" });
-  if (!res.ok) throw new Error("Не удалось загрузить список магазинов");
-  return res.json();
+    "Ошибка валидации предмета",
+  );
 }
 
-export async function fetchAllItems() {
-  const res = await fetch("/api/items/?limit=1000");
-  if (!res.ok) throw new Error("Ошибка загрузки каталога");
-  const data = await res.json();
-  // Если бэкенд возвращает пагинированный объект { items: [...] }, берем data.items
-  return Array.isArray(data) ? data : (data.items || []);
+export function updateCatalogItem(
+  itemId: number,
+  payload: ItemUpdatePayload,
+): Promise<CatalogItem> {
+  return request<CatalogItem>(
+    `/items/${itemId}`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    "Ошибка обновления предмета",
+  );
 }
 
-export async function createShop(payload: any): Promise<Shop> {
-  const res = await fetch(`${API_BASE}/shops/`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) throw new Error("Ошибка создания лавки");
-  return res.json();
-}
-
-export async function updateInventoryItem(inventoryId: number, data: { price?: number; quantity?: number }) {
-  const res = await fetch(`${API_BASE}/inventory/${inventoryId}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  });
-  if (!res.ok) throw new Error("Не удалось обновить параметры товара");
-  return res.json();
-}
-export async function prevDay(id: number): Promise<Shop> {
-  const res = await fetch(`${API_BASE}/shops/${id}/prev-day`, { method: "POST" });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.detail || "Нельзя вернуться дальше стартовой даты");
-  }
-  return res.json();
-}
-
-export async function updatePriceMultiplier(shopId: number, multiplier: number): Promise<Shop> {
-  const res = await fetch(`${API_BASE}/shops/${shopId}/price-multiplier`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ price_multiplier: multiplier }), // Ключ обязан называться строго price_multiplier
-  });
-
-  if (!res.ok) {
-    const errorData = await res.json().catch(() => ({}));
-    throw new Error(errorData.detail ? JSON.stringify(errorData.detail) : "Сбой обновления наценки");
-  }
-
-  return res.json();
+export async function deleteCatalogItem(itemId: number): Promise<void> {
+  await request<{ status: string; deleted_id: number }>(
+    `/items/${itemId}`,
+    { method: "DELETE" },
+    "Ошибка удаления предмета",
+  );
 }
 
 export async function exportCatalogJson(): Promise<void> {
-  const res = await fetch(`${API_BASE}/items/export/json`);
-  if (!res.ok) throw new Error("Ошибка экспорта каталога");
-  const data = await res.json();
+  const data = await request<CatalogItem[]>("/items/export/json", {}, "Ошибка экспорта каталога");
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -140,108 +302,17 @@ export async function exportCatalogJson(): Promise<void> {
   URL.revokeObjectURL(url);
 }
 
-export async function sellShopItem(shopId: number, inventoryId: number): Promise<Shop> {
-  const res = await fetch(`${API_BASE}/shops/${shopId}/inventory/${inventoryId}/sell`, {
-    method: "POST",
-  });
-  if (!res.ok) throw new Error("Ошибка оформления продажи");
-  return res.json();
-}
-export async function updateCatalogItem(itemId: number, payload: Partial<any>): Promise<any> {
-  const res = await fetch(`${API_BASE}/items/${itemId}`, {
-    method: "PATCH",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.detail || "Ошибка обновления предмета");
-  }
-  return res.json();
-}
-
-export async function fetchShopOrders(shopId: number): Promise<any[]> {
-  const res = await fetch(`${API_BASE}/shops/${shopId}/orders`);
-  if (!res.ok) throw new Error("Ошибка загрузки заказов");
-  return res.json();
-}
-
-export async function createSpecialOrder(
-  shopId: number,
-  payload: { item_id: number; customer_name: string; days_to_deliver: number; custom_price?: number }
-): Promise<any> {
-  const res = await fetch(`${API_BASE}/shops/${shopId}/orders`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) throw new Error("Ошибка создания заказа");
-  return res.json();
-}
-
-export async function cancelSpecialOrder(shopId: number, orderId: number): Promise<void> {
-  const res = await fetch(`${API_BASE}/shops/${shopId}/orders/${orderId}`, {
-    method: "DELETE",
-  });
-  if (!res.ok) throw new Error("Ошибка отмены заказа");
-}
-
-export async function deleteCatalogItem(itemId: number): Promise<void> {
-  const res = await fetch(`${API_BASE}/items/${itemId}`, {
-    method: "DELETE",
-  });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.detail || "Ошибка удаления предмета");
-  }
-}
-export async function addItemToShop(
-  shopId: number,
-  payload: {
-    item_id: number;
-    quantity: number;
-    custom_price?: number;
-    custom_name?: string;
-  }
-): Promise<Shop> {
-  const res = await fetch(`${API_BASE}/shops/${shopId}/inventory/add`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) throw new Error("Ошибка добавления предмета в магазин");
-  return res.json();
-}
-
-export async function importCatalogJson(file: File): Promise<{ created: number; skipped: number }> {
+export function importCatalogJson(
+  file: File,
+): Promise<{ created: number; skipped: number }> {
   const formData = new FormData();
   formData.append("file", file);
-  const res = await fetch(`${API_BASE}/items/import/json`, {
-    method: "POST",
-    body: formData,
-  });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.detail || "Ошибка импорта каталога");
-  }
-  return res.json();
-}
-
-export async function fetchTaxonomy(): Promise<Taxonomy> {
-  const res = await fetch(`${API_BASE}/items/meta/taxonomy`);
-  if (!res.ok) throw new Error("Не удалось загрузить таксономию");
-  return res.json();
-}
-
-export async function createItem(data: any) {
-  const res = await fetch(`${API_BASE}/items/`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(data),
-  });
-  if (!res.ok) {
-    const err = await res.json();
-    throw new Error(err.detail?.[0]?.msg || "Ошибка валидации предмета");
-  }
-  return res.json();
+  return request<{ created: number; skipped: number }>(
+    "/items/import/json",
+    {
+      method: "POST",
+      body: formData,
+    },
+    "Ошибка импорта каталога",
+  );
 }

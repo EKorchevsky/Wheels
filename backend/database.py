@@ -1,13 +1,25 @@
+import os
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-# Формат: postgresql://пользователь:пароль@хост:порт/имя_базы
-DATABASE_URL = "postgresql://postgres:123789@localhost:5432/dnd_shop"
+try:
+    from dotenv import load_dotenv
 
-engine = create_engine(DATABASE_URL)
+    load_dotenv()
+except ImportError:
+    pass
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql://postgres:postgres@localhost:5432/dnd_shop",
+)
+
+engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
 Base = declarative_base()
+
 
 def get_db():
     db = SessionLocal()

@@ -1,253 +1,473 @@
 import random
-import datetime
-from sqlalchemy.orm import Session
-from backend.models import Shop, Item, ShopInventory, ShopLog
-from backend.schemas import ITEM_TAXONOMY
+import re
+from datetime import date, datetime, timedelta
+from typing import Optional, Tuple
 
-RARITY_ORDER = ["Легендарный", "Очень редкий", "Редкий", "Необычный", "Обычный"]
+from fastapi import HTTPException
+from sqlalchemy import or_
+from sqlalchemy.orm import Session
+
+import backend.models as models
+import backend.schemas as schemas
+
+
+def normalize_date(val) -> date:
+    if isinstance(val, str):
+        return datetime.strptime(val, "%Y-%m-%d").date()
+    return val
+
 
 def roll_rarity() -> str:
     r = random.randint(1, 2445)
     if r <= 2000:
         return "Обычный"
-    elif r <= 2400:
+    if r <= 2400:
         return "Необычный"
-    elif r <= 2440:
+    if r <= 2440:
         return "Редкий"
-    elif r <= 2444:
+    if r <= 2444:
         return "Очень редкий"
+    return "Легендарный"
+
+
+def resolve_template_item(item: models.Item) -> Tuple[Optional[str], Optional[str]]:
+    """Превращает DMG-шаблон в конкретный экземпляр с выбранным подтипом и названием."""
+    if not item.is_template:
+        return None, None
+
+    if item.sub_category:
+        subs = [s.strip() for s in item.sub_category.split(",") if s.strip()]
     else:
-        return "Легендарный"
+        subs = schemas.ITEM_TAXONOMY.get(item.category, [])
 
-def get_item_with_fallback(db: Session, allowed_categories: list, is_consumable: bool, target_rarity: str):
-    idx = RARITY_ORDER.index(target_rarity)
-    for rarity in RARITY_ORDER[idx:]:
-        query = db.query(Item).filter(
-            Item.is_consumable == is_consumable,
-            Item.rarity == rarity
-        )
-        if allowed_categories:
-            query = query.filter(Item.category.in_(allowed_categories))
-        items = query.all()
-        if items:
-            return random.choice(items)
-    
-    # Резервный поиск без учета редкости
-    query = db.query(Item).filter(Item.is_consumable == is_consumable)
-    if allowed_categories:
-        query = query.filter(Item.category.in_(allowed_categories))
-    items = query.all()
-    return random.choice(items) if items else None
+    if not subs:
+        return None, None
 
-def calculate_quotas(shop: Shop):
-    total = shop.total_slots
-    r_sum = shop.ratio_consumables_x + shop.ratio_consumables_y
-    if r_sum > 0:
-        consumables_quota = int(total * (shop.ratio_consumables_x / r_sum))
+    custom_sub_category = random.choice(subs)
+
+    if re.search(r"доспех", item.name, flags=re.IGNORECASE):
+        custom_name = re.sub(r"доспех", custom_sub_category, item.name, count=1, flags=re.IGNORECASE)
+    elif re.search(r"оружие", item.name, flags=re.IGNORECASE):
+        custom_name = re.sub(r"оружие", custom_sub_category, item.name, count=1, flags=re.IGNORECASE)
     else:
-        consumables_quota = total // 4
-    permanents_quota = max(0, total - consumables_quota)
-    return consumables_quota, permanents_quota
+        custom_name = f"{custom_sub_category} ({item.name})"
 
-def generate_initial_inventory(db: Session, shop: Shop):
-    consumables_quota, permanents_quota = calculate_quotas(shop)
-    
-    records = []
-    # 1. Расходники (зелья, свитки)
-    for _ in range(consumables_quota):
-        rarity = roll_rarity_d2445()
-        item = get_item_with_fallback(db, shop.allowed_categories, is_consumable=True, target_rarity=rarity)
-        if item:
-            final_name, final_sub = resolve_item_details(item)
-            price = max(1, int(item.base_price * shop.price_multiplier * random.uniform(0.9, 1.2)))
-            records.append(ShopInventory(
-                shop_id=shop.id,
-                item_id=item.id,
-                target_date=shop.current_date,
-                quantity=random.randint(2, 5),
-                price=price,
-                custom_name=final_name,
-                custom_sub_category=final_sub
-            ))
-            
-    # 2. Нерасходники (оружие, броня, чудесные предметы)
-    for _ in range(permanents_quota):
-        rarity = roll_rarity_d2445()
-        item = get_item_with_fallback(db, shop.allowed_categories, is_consumable=False, target_rarity=rarity)
-        if item:
-            final_name, final_sub = resolve_item_details(item)
-            price = max(1, int(item.base_price * shop.price_multiplier * random.uniform(0.9, 1.2)))
-            records.append(ShopInventory(
-                shop_id=shop.id,
-                item_id=item.id,
-                target_date=shop.current_date,
-                quantity=1,
-                price=price,
-                custom_name=final_name,
-                custom_sub_category=final_sub
-            ))
-            
-    db.add_all(records)
-    db.commit()
- 
-def resolve_item_details(item: Item):
-    if not getattr(item, "is_template", False):
-        return item.name, item.sub_category
+    return custom_name, custom_sub_category
 
-    name = item.name
-    sub_cat = item.sub_category
 
-    if item.category == "Оружие":
-        sub_cat = random.choice(ITEM_TAXONOMY["Оружие"])
-        if "оружие" in name.lower():
-            import re
-            name = re.sub(r'(?i)оружие', sub_cat, name)
-        else:
-            name = f"{sub_cat} ({item.name})"
+def get_shop_data(shop_id: int, db: Session) -> dict:
+    shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
+    if not shop:
+        raise HTTPException(status_code=404, detail="Магазин не найден")
 
-    elif item.category == "Броня":
-        sub_cat = random.choice(ITEM_TAXONOMY["Броня"])
-        if "доспех" in name.lower():
-            import re
-            name = re.sub(r'(?i)доспех', sub_cat, name)
-        else:
-            name = f"{sub_cat} ({item.name})"
+    inv_records = (
+        db.query(models.ShopInventory)
+        .filter(models.ShopInventory.shop_id == shop.id)
+        .all()
+    )
 
-    return name, sub_cat
+    items_data = []
+    for inv in inv_records:
+        item = inv.item
+        if not item:
+            continue
+        items_data.append({
+            "inventory_id": inv.id,
+            "item_id": item.id,
+            "name": inv.custom_name or item.name,
+            "category": item.category,
+            "sub_category": inv.custom_sub_category or item.sub_category,
+            "rarity": item.rarity,
+            "price": inv.price,
+            "quantity": inv.quantity,
+            "is_consumable": item.is_consumable,
+            "is_template": item.is_template,
+            "source_url": item.source_url,
+        })
 
-def simulate_npc_purchases(db: Session, shop: Shop, target_date: datetime.date, current_items: list):
-    purchases_count = max(0, random.randint(1, 4) - 2)
-    if purchases_count == 0 or not current_items:
+    logs_data = [
+        {"id": log.id, "date": str(log.date), "message": log.message}
+        for log in sorted(shop.logs, key=lambda entry: entry.id, reverse=True)
+    ]
+
+    return {
+        "id": shop.id,
+        "name": shop.name,
+        "city": shop.city,
+        "price_multiplier": float(shop.price_multiplier or 1.0),
+        "start_date": str(shop.start_date),
+        "current_date": str(shop.current_date),
+        "next_supply_date": str(shop.next_supply_date),
+        "blacklisted_items": shop.blacklisted_items or [],
+        "items": items_data,
+        "logs": logs_data,
+    }
+
+
+def save_shop_snapshot(shop_id: int, db: Session, max_depth: int = 5) -> None:
+    shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
+    if not shop:
         return
 
-    for _ in range(purchases_count):
-        if not current_items:
-            break
-            
-        r_roll = random.randint(1, 100)
-        if r_roll <= 80:
-            target_rarity = "Обычный"
-        elif r_roll <= 95:
-            target_rarity = "Необычный"
-        elif r_roll <= 99:
-            target_rarity = "Редкий"
-        else:
-            target_rarity = "Очень редкий"
-
-        matching = [inv for inv in current_items if inv.item.rarity == target_rarity]
-        chosen = None
-
-        if matching:
-            chosen = random.choice(matching)
-        else:
-            if random.random() < 0.5:
-                fallback_pool = [inv for inv in current_items if inv.item.rarity in ["Обычный", "Необычный", "Редкий"]]
-                if fallback_pool:
-                    chosen = random.choice(fallback_pool)
-
-        if chosen:
-            # Выводим конкретизированное имя (например, "Глефа +1"), если оно есть
-            item_display_name = chosen.custom_name or chosen.item.name
-            msg = f"NPC купил {item_display_name} ({chosen.item.rarity}) за {chosen.price} зм."
-            db.add(ShopLog(shop_id=shop.id, date=target_date, message=msg))
-            
-            if chosen.item.is_consumable:
-                chosen.quantity -= 1
-                if chosen.quantity <= 0:
-                    current_items.remove(chosen)
-            else:
-                current_items.remove(chosen)
-
-def simulate_day_forward(db: Session, shop: Shop, from_date: datetime.date, to_date: datetime.date):
-    prev_inventory = db.query(ShopInventory).filter(
-        ShopInventory.shop_id == shop.id,
-        ShopInventory.target_date == from_date
-    ).all()
-
-    # Вспомогательный класс для симуляции в памяти
-    class TempItem:
-        def __init__(self, item_id, item, quantity, price, custom_name, custom_sub_category):
-            self.item_id = item_id
-            self.item = item
-            self.quantity = quantity
-            self.price = price
-            self.custom_name = custom_name
-            self.custom_sub_category = custom_sub_category
-
-    temp_list = [
-        TempItem(
-            item_id=entry.item_id,
-            item=entry.item,
-            quantity=entry.quantity,
-            price=entry.price,
-            custom_name=entry.custom_name,
-            custom_sub_category=entry.custom_sub_category
-        )
-        for entry in prev_inventory
+    inv_items = (
+        db.query(models.ShopInventory)
+        .filter(models.ShopInventory.shop_id == shop_id)
+        .all()
+    )
+    inventory_dump = [
+        {
+            "item_id": inv.item_id,
+            "quantity": inv.quantity,
+            "price": inv.price,
+            "target_date": inv.target_date.isoformat() if inv.target_date else None,
+            "custom_name": inv.custom_name,
+            "custom_sub_category": inv.custom_sub_category,
+        }
+        for inv in inv_items
     ]
 
-    # Симуляция покупок NPC
-    simulate_npc_purchases(db, shop, to_date, temp_list)
+    orders = (
+        db.query(models.SpecialOrder)
+        .filter(models.SpecialOrder.shop_id == shop_id)
+        .all()
+    )
+    orders_dump = [
+        {
+            "id": order.id,
+            "item_id": order.item_id,
+            "customer_name": order.customer_name,
+            "order_date": order.order_date.isoformat(),
+            "delivery_date": order.delivery_date.isoformat(),
+            "price": order.price,
+            "status": order.status,
+        }
+        for order in orders
+    ]
 
-    # Проверка прибытия каравана поставки
-    if to_date >= shop.next_supply_date:
-        db.add(ShopLog(shop_id=shop.id, date=to_date, message="Прибыл караван с новой поставкой! Обычные товары обновлены."))
-        
-        # Списываем все обычные вещи
-        temp_list = [inv for inv in temp_list if inv.item.rarity != "Обычный"]
-        
-        consumables_quota, permanents_quota = calculate_quotas(shop)
-        current_consumables = sum(1 for inv in temp_list if inv.item.is_consumable)
-        current_permanents = sum(1 for inv in temp_list if not inv.item.is_consumable)
-        
-        # Добираем расходники
-        for _ in range(max(0, consumables_quota - current_consumables)):
-            rarity = roll_rarity_d2445()
-            item = get_item_with_fallback(db, shop.allowed_categories, is_consumable=True, target_rarity=rarity)
-            if item:
-                final_name, final_sub = resolve_item_details(item)
-                price = max(1, int(item.base_price * shop.price_multiplier * random.uniform(0.9, 1.2)))
-                temp_list.append(TempItem(
-                    item_id=item.id,
-                    item=item,
-                    quantity=random.randint(2, 5),
-                    price=price,
-                    custom_name=final_name,
-                    custom_sub_category=final_sub
-                ))
-                
-        # Добираем постоянные предметы
-        for _ in range(max(0, permanents_quota - current_permanents)):
-            rarity = roll_rarity_d2445()
-            item = get_item_with_fallback(db, shop.allowed_categories, is_consumable=False, target_rarity=rarity)
-            if item:
-                final_name, final_sub = resolve_item_details(item)
-                price = max(1, int(item.base_price * shop.price_multiplier * random.uniform(0.9, 1.2)))
-                temp_list.append(TempItem(
-                    item_id=item.id,
-                    item=item,
-                    quantity=1,
-                    price=price,
-                    custom_name=final_name,
-                    custom_sub_category=final_sub
-                ))
+    snapshot_payload = {
+        "current_date": shop.current_date.isoformat(),
+        "next_supply_date": shop.next_supply_date.isoformat(),
+        "inventory": inventory_dump,
+        "orders": orders_dump,
+    }
 
-        # Назначаем следующую поставку
-        interval = random.randint(shop.supply_days_min, shop.supply_days_max)
-        shop.next_supply_date = to_date + datetime.timedelta(days=interval)
-
-    # Сохраняем слепок нового дня в БД
-    new_records = [
-        ShopInventory(
+    db.add(
+        models.ShopSnapshot(
             shop_id=shop.id,
-            item_id=inv.item_id,
-            target_date=to_date,
-            quantity=inv.quantity,
-            price=inv.price,
-            custom_name=inv.custom_name,
-            custom_sub_category=inv.custom_sub_category
+            created_at_sim_date=shop.current_date,
+            state_data=snapshot_payload,
         )
-        for inv in temp_list
-    ]
-    db.add_all(new_records)
+    )
+    db.flush()
+
+    # Ограничиваем глубину истории снимков
+    all_snapshots = (
+        db.query(models.ShopSnapshot)
+        .filter(models.ShopSnapshot.shop_id == shop.id)
+        .order_by(models.ShopSnapshot.id.desc())
+        .all()
+    )
+    for old_snapshot in all_snapshots[max_depth:]:
+        db.delete(old_snapshot)
+    db.flush()
+
+
+def restore_shop_snapshot(shop: models.Shop, db: Session) -> dict:
+    last_snapshot = (
+        db.query(models.ShopSnapshot)
+        .filter(models.ShopSnapshot.shop_id == shop.id)
+        .order_by(models.ShopSnapshot.id.desc())
+        .first()
+    )
+    if not last_snapshot:
+        raise HTTPException(
+            status_code=400,
+            detail="История снимков пуста, дальше назад нельзя",
+        )
+
+    state = last_snapshot.state_data
+    existing_item_ids = {item_id for (item_id,) in db.query(models.Item.id).all()}
+
+    shop.current_date = date.fromisoformat(state["current_date"])
+    shop.next_supply_date = date.fromisoformat(state["next_supply_date"])
+
+    db.query(models.ShopInventory).filter(models.ShopInventory.shop_id == shop.id).delete()
+    db.flush()
+
+    for entry in state.get("inventory", []):
+        if entry["item_id"] not in existing_item_ids:
+            continue
+        db.add(
+            models.ShopInventory(
+                shop_id=shop.id,
+                item_id=entry["item_id"],
+                quantity=entry["quantity"],
+                price=entry["price"],
+                target_date=(
+                    date.fromisoformat(entry["target_date"])
+                    if entry.get("target_date")
+                    else shop.current_date
+                ),
+                custom_name=entry.get("custom_name"),
+                custom_sub_category=entry.get("custom_sub_category"),
+            )
+        )
+
+    if "orders" in state:
+        saved_order_ids = {o["id"] for o in state["orders"]}
+        for order in db.query(models.SpecialOrder).filter(models.SpecialOrder.shop_id == shop.id).all():
+            if order.id not in saved_order_ids:
+                db.delete(order)
+
+        for saved_o in state["orders"]:
+            if saved_o["item_id"] not in existing_item_ids:
+                continue
+            existing_o = (
+                db.query(models.SpecialOrder)
+                .filter(models.SpecialOrder.id == saved_o["id"])
+                .first()
+            )
+            if existing_o:
+                existing_o.status = saved_o["status"]
+            else:
+                db.add(
+                    models.SpecialOrder(
+                        id=saved_o["id"],
+                        shop_id=shop.id,
+                        item_id=saved_o["item_id"],
+                        customer_name=saved_o["customer_name"],
+                        order_date=date.fromisoformat(saved_o["order_date"]),
+                        delivery_date=date.fromisoformat(saved_o["delivery_date"]),
+                        price=saved_o["price"],
+                        status=saved_o["status"],
+                    )
+                )
+
+    db.add(
+        models.ShopLog(
+            shop_id=shop.id,
+            date=shop.current_date,
+            message=f"⏪ Время отмотано назад на {shop.current_date.isoformat()} (из снимка истории).",
+        )
+    )
+    db.delete(last_snapshot)
     db.commit()
+    db.refresh(shop)
+    return get_shop_data(shop_id=shop.id, db=db)
+
+
+def trigger_caravan_arrival(
+    shop: models.Shop,
+    db: Session,
+    supply_interval_days: Optional[int] = None,
+    target_slots: Optional[int] = None,
+) -> None:
+    curr = normalize_date(shop.current_date)
+    mult = float(shop.price_multiplier or 1.0)
+    slots_limit = target_slots or shop.total_slots or 12
+    interval = supply_interval_days or shop.supply_interval_days or 7
+
+    # 1. Ротация старых предметов (спецзаказы не трогаем)
+    current_inv = (
+        db.query(models.ShopInventory)
+        .filter(models.ShopInventory.shop_id == shop.id)
+        .all()
+    )
+    for inv in current_inv:
+        if inv.custom_name and inv.custom_name.startswith("[Заказ:"):
+            continue
+        rarity = inv.item.rarity if inv.item else "Обычный"
+        if rarity == "Обычный":
+            db.delete(inv)
+        elif rarity == "Необычный" and random.random() < 0.5:
+            db.delete(inv)
+    db.flush()
+
+    # 2. Подсчёт свободных слотов без учёта спецзаказов
+    non_order_filter = or_(
+        models.ShopInventory.custom_name.is_(None),
+        ~models.ShopInventory.custom_name.ilike("[Заказ:%"),
+    )
+    occupied_count = (
+        db.query(models.ShopInventory)
+        .filter(models.ShopInventory.shop_id == shop.id, non_order_filter)
+        .count()
+    )
+    slots_needed = max(0, slots_limit - occupied_count)
+
+    # 3. Фильтрация каталога по категориям и чёрному списку
+    allowed_cats = shop.allowed_categories
+    blacklisted = shop.blacklisted_items or []
+
+    item_query = db.query(models.Item)
+    if allowed_cats and isinstance(allowed_cats, list):
+        item_query = item_query.filter(models.Item.category.in_(allowed_cats))
+    if blacklisted:
+        item_query = item_query.filter(models.Item.id.notin_(blacklisted))
+
+    all_items = item_query.all()
+    if not all_items:
+        fallback_query = db.query(models.Item)
+        if blacklisted:
+            fallback_query = fallback_query.filter(models.Item.id.notin_(blacklisted))
+        all_items = fallback_query.all()
+
+    # 4. Генерация предметов на свободные полки
+    if all_items and slots_needed > 0:
+        consumables = [it for it in all_items if it.is_consumable]
+        permanents = [it for it in all_items if not it.is_consumable]
+
+        by_rarity_c: dict = {}
+        for it in consumables:
+            by_rarity_c.setdefault(it.rarity, []).append(it)
+
+        by_rarity_p: dict = {}
+        for it in permanents:
+            by_rarity_p.setdefault(it.rarity, []).append(it)
+
+        ratio = shop.consumable_ratio if shop.consumable_ratio is not None else 30
+        target_consumables_total = int(round(slots_limit * (ratio / 100.0)))
+
+        current_c_count = (
+            db.query(models.ShopInventory)
+            .join(models.Item)
+            .filter(
+                models.ShopInventory.shop_id == shop.id,
+                models.Item.is_consumable.is_(True),
+                non_order_filter,
+            )
+            .count()
+        )
+        consumables_to_add = max(0, target_consumables_total - current_c_count)
+
+        remaining_inv = (
+            db.query(models.ShopInventory)
+            .filter(models.ShopInventory.shop_id == shop.id)
+            .all()
+        )
+        used_item_ids = {inv.item_id for inv in remaining_inv if inv.item_id}
+
+        for i in range(slots_needed):
+            want_consumable = i < consumables_to_add
+            target_dict = by_rarity_c if want_consumable else by_rarity_p
+            fallback_list = consumables if want_consumable else permanents
+
+            if not fallback_list:
+                target_dict = by_rarity_p if want_consumable else by_rarity_c
+                fallback_list = all_items
+
+            target_rarity = roll_rarity()
+            pool = (
+                target_dict.get(target_rarity)
+                or target_dict.get("Обычный")
+                or target_dict.get("Необычный")
+                or fallback_list
+            )
+
+            if not want_consumable:
+                unique_pool = [it for it in pool if it.id not in used_item_ids]
+                if unique_pool:
+                    pool = unique_pool
+
+            chosen = random.choice(pool)
+            used_item_ids.add(chosen.id)
+            qty = random.randint(1, 3) if chosen.is_consumable else 1
+
+            price_variance = random.uniform(0.9, 1.2)
+            item_price = max(1, int(round(chosen.base_price * mult * price_variance)))
+            custom_name, custom_sub_category = resolve_template_item(chosen)
+
+            db.add(
+                models.ShopInventory(
+                    shop_id=shop.id,
+                    item_id=chosen.id,
+                    target_date=curr,
+                    quantity=qty,
+                    price=item_price,
+                    custom_name=custom_name,
+                    custom_sub_category=custom_sub_category,
+                )
+            )
+
+    # 5. Сдвиг даты каравана и запись в журнал
+    shop.next_supply_date = curr + timedelta(days=interval)
+    db.add(
+        models.ShopLog(
+            shop_id=shop.id,
+            date=curr,
+            message=f"🐫 Прибыл караван! Витрина укомплектована до {slots_limit} слотов.",
+        )
+    )
+
+
+def simulate_npc_purchases(shop: models.Shop, db: Session) -> None:
+    """С вероятностью 70% местный житель покупает 1 товар за день."""
+    all_inv = (
+        db.query(models.ShopInventory)
+        .filter(models.ShopInventory.shop_id == shop.id)
+        .all()
+    )
+    inv_items = [
+        inv
+        for inv in all_inv
+        if not (inv.custom_name and inv.custom_name.startswith("[Заказ:"))
+    ]
+    if not inv_items or random.random() >= 0.7:
+        return
+
+    cheap_items = [
+        inv
+        for inv in inv_items
+        if inv.item and (inv.item.is_consumable or inv.item.rarity == "Обычный")
+    ]
+    target = random.choice(cheap_items or inv_items)
+    item_name = target.custom_name or (target.item.name if target.item else "Товар")
+
+    target.quantity -= 1
+    db.add(
+        models.ShopLog(
+            shop_id=shop.id,
+            date=normalize_date(shop.current_date),
+            message=f"🛒 Местный житель купил: {item_name} (1 шт.) за {target.price} зм",
+        )
+    )
+
+    if target.quantity <= 0:
+        db.delete(target)
+    db.flush()
+
+
+def process_pending_orders(shop: models.Shop, db: Session) -> None:
+    shop_curr = normalize_date(shop.current_date)
+    orders = (
+        db.query(models.SpecialOrder)
+        .filter(
+            models.SpecialOrder.shop_id == shop.id,
+            models.SpecialOrder.status == "pending",
+        )
+        .all()
+    )
+
+    for order in orders:
+        if normalize_date(order.delivery_date) <= shop_curr:
+            order.status = "ready"
+            item = db.query(models.Item).filter(models.Item.id == order.item_id).first()
+            item_name = item.name if item else "Заказной предмет"
+
+            db.add(
+                models.ShopInventory(
+                    shop_id=shop.id,
+                    item_id=order.item_id,
+                    target_date=shop_curr,
+                    quantity=1,
+                    price=order.price,
+                    custom_name=f"[Заказ: {order.customer_name}] {item_name}",
+                )
+            )
+            db.add(
+                models.ShopLog(
+                    shop_id=shop.id,
+                    date=shop_curr,
+                    message=f"📦 Прибыл спецзаказ для {order.customer_name}: {item_name} ({order.price} зм)",
+                )
+            )
