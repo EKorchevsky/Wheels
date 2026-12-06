@@ -1,5 +1,6 @@
 """HTTP-маршруты конструктора энкаунтеров."""
 
+from types import SimpleNamespace
 from typing import Any, List, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
@@ -88,7 +89,7 @@ def _entry_out(entry: models.EncounterEntry, table: models.EncounterTable) -> di
         table.party_size,
         table.party_level,
     )
-    warnings = result["warnings"]
+    warnings = list(result["warnings"])
     if not entry.is_empty and not entry.monsters:
         warnings.append("В боевой строке нет монстров")
     if entry.is_empty and entry.monsters:
@@ -116,7 +117,7 @@ def _entry_out(entry: models.EncounterEntry, table: models.EncounterTable) -> di
         ],
         "xp": result["xp"],
         "difficulty": result["difficulty"],
-        "warnings": warnings,
+        "warnings": list(dict.fromkeys(warnings)),
     }
 
 
@@ -184,6 +185,14 @@ def _json_contains(column, value: str):
     return cast(column, String).like(f'%"{escaped}"%', escape="\\")
 
 
+def _split(values: Optional[List[str]]) -> Optional[List[str]]:
+    """Принимает и повторяющиеся параметры, и значения через запятую."""
+    if not values:
+        return None
+    result = [part.strip() for value in values for part in value.split(",") if part.strip()]
+    return result or None
+
+
 @router.get("/monsters/", response_model=schemas.MonsterPage, tags=MONSTERS)
 def list_monsters(
     limit: int = Query(50, ge=1, le=200),
@@ -199,6 +208,22 @@ def list_monsters(
     can_fly: Optional[bool] = None,
     alignment: Optional[str] = None,
     tag: Optional[str] = None,
+    sizes: Optional[List[str]] = Query(None),
+    creature_tags: Optional[List[str]] = Query(None),
+    conditions: Optional[List[str]] = Query(None),
+    saves: Optional[List[str]] = Query(None),
+    action_tags: Optional[List[str]] = Query(None),
+    trait_tags: Optional[List[str]] = Query(None),
+    misc_tags: Optional[List[str]] = Query(None),
+    sense_tags: Optional[List[str]] = Query(None),
+    movement_tags: Optional[List[str]] = Query(None),
+    damage_immunities: Optional[List[str]] = Query(None),
+    damage_resistances: Optional[List[str]] = Query(None),
+    treasure: Optional[List[str]] = Query(None),
+    has_lair: Optional[bool] = None,
+    has_bonus_action: Optional[bool] = None,
+    has_reaction: Optional[bool] = None,
+    has_telepathy: Optional[bool] = None,
     db: Session = Depends(get_db),
 ):
     Monster = models.Monster
@@ -237,31 +262,83 @@ def list_monsters(
             )
         )
 
+    extended = SimpleNamespace(
+        sizes=_split(sizes), creature_tags=_split(creature_tags), conditions=_split(conditions),
+        saves=_split(saves), action_tags=_split(action_tags), trait_tags=_split(trait_tags),
+        misc_tags=_split(misc_tags), sense_tags=_split(sense_tags),
+        movement_tags=_split(movement_tags), damage_immunities=_split(damage_immunities),
+        damage_resistances=_split(damage_resistances), treasure=_split(treasure),
+        has_lair=has_lair, has_bonus_action=has_bonus_action,
+        has_reaction=has_reaction, has_telepathy=has_telepathy,
+    )
+    ordered = query.order_by(Monster.name, Monster.id)
+    if services.has_extended_filters(extended):
+        # Сложные условия (JSON внутри statblock) проверяются в Python после SQL-отбора
+        matched = [m for m in ordered.all() if services.matches_extended_filters(m, extended)]
+        return {
+            "items": matched[offset:offset + limit], "total": len(matched),
+            "limit": limit, "offset": offset,
+        }
     total = query.count()
-    items = query.order_by(Monster.name, Monster.id).offset(offset).limit(limit).all()
+    items = ordered.offset(offset).limit(limit).all()
     return {"items": items, "total": total, "limit": limit, "offset": offset}
 
 
 @router.get("/monsters/filters", response_model=schemas.MonsterFilters, tags=MONSTERS)
 def monster_filters(db: Session = Depends(get_db)):
     Monster = models.Monster
-    rows = db.query(
-        Monster.source, Monster.creature_type, Monster.environment,
-        Monster.creature_tags, Monster.combat_tags,
-    ).all()
+    rows = db.query(Monster).all()
     sources, types, environments, tags = set(), set(), set(), set()
-    for source, creature_type, environment, creature_tags, combat_tags in rows:
-        sources.add(source)
-        types.add(creature_type)
-        environments.update(environment or [])
-        tags.update(creature_tags or [])
+    sizes, creature_tags, treasure, movement = set(), set(), set(), set()
+    damage_immunities, damage_resistances = set(), set()
+    combat = {key: set() for key in (
+        "conditions", "saves", "action_tags", "trait_tags", "misc_tags", "sense_tags",
+    )}
+    combat_keys = {
+        "conditions": ("conditionInflict", "conditionInflictSpell"),
+        "saves": ("savingThrowForced",),
+        "action_tags": ("actionTags",),
+        "trait_tags": ("traitTags",),
+        "misc_tags": ("miscTags",),
+        "sense_tags": ("senseTags",),
+    }
+    for m in rows:
+        sources.add(m.source)
+        types.add(m.creature_type)
+        environments.update(m.environment or [])
+        tags.update(m.creature_tags or [])
         for key in data.FILTERABLE_TAG_KEYS:
-            tags.update(t for t in (combat_tags or {}).get(key, []) if isinstance(t, str))
+            tags.update(t for t in (m.combat_tags or {}).get(key, []) if isinstance(t, str))
+        sizes.update(services.monster_sizes(m))
+        creature_tags.update(
+            t for t in (m.creature_tags or []) if isinstance(t, str)
+        )
+        creature_tags.update(
+            part.strip() for part in (m.group_name or "").split(",") if part.strip()
+        )
+        treasure.update(t for t in (m.treasure or []) if isinstance(t, str))
+        movement.update(services.monster_movement(m))
+        block = m.statblock or {}
+        damage_immunities.update(services.extract_damage_types(block.get("immune")))
+        damage_resistances.update(services.extract_damage_types(block.get("resist")))
+        for name, keys in combat_keys.items():
+            for key in keys:
+                combat[name].update(
+                    t for t in (m.combat_tags or {}).get(key, []) if isinstance(t, str)
+                )
+    order = {code: i for i, code in enumerate(data.SIZE_CODES)}
     return {
         "sources": sorted(sources),
         "creature_types": sorted(types),
         "environments": sorted(environments),
         "tags": sorted(tags),
+        "sizes": sorted(sizes, key=lambda s: order.get(s, 99)),
+        "creature_tags": sorted(creature_tags, key=str.lower),
+        "movement_tags": [t for t in data.MOVEMENT_TAGS if t in movement],
+        "treasure": sorted(treasure),
+        "damage_immunities": sorted(damage_immunities),
+        "damage_resistances": sorted(damage_resistances),
+        **{name: sorted(values) for name, values in combat.items()},
     }
 
 
@@ -424,6 +501,20 @@ def autofill(
     warnings = services.autofill_table(db, table, params or schemas.GenerationParams())
     db.commit()
     return {"table": _table_out(_load_table(db, table_id)), "warnings": warnings}
+
+
+@router.post(
+    "/encounters/tables/{table_id}/pool-preview",
+    response_model=schemas.PoolPreview,
+    tags=ENCOUNTERS,
+)
+def pool_preview(
+    table_id: int,
+    params: Optional[schemas.GenerationParams] = None,
+    db: Session = Depends(get_db),
+):
+    table = _load_table(db, table_id)
+    return services.pool_preview(db, table, params or schemas.GenerationParams())
 
 
 @router.post(

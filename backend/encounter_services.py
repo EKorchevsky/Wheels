@@ -4,6 +4,7 @@
 Функции принимают объект random.Random, чтобы результат можно было воспроизвести.
 """
 
+import itertools
 import random
 import re
 from dataclasses import dataclass
@@ -78,6 +79,7 @@ _ABILITIES = {
     "int": "Intelligence", "wis": "Wisdom", "cha": "Charisma",
 }
 _ATTACK_KINDS = {"m": "Melee", "r": "Ranged"}
+_ATTACK_MODS = {"w": "Weapon", "s": "Spell"}
 _FIXED_TAGS = {
     "h": "Hit: ",
     "hom": "Hit or Miss: ",
@@ -104,13 +106,23 @@ def _render_tag(match: re.Match) -> str:
     if tag in ("scaledamage", "scaledice"):
         return parts[-1].strip()
     if tag in ("atkr", "atk"):
-        kinds = []
+        # 2014: mw, rw, ms, rs, "mw,rw"; 2024: m, r, "m,r"
+        parsed = []
         for code in first.split(","):
-            kind = _ATTACK_KINDS.get(code.strip()[:1])
-            if kind and kind not in kinds:
-                kinds.append(kind)
+            code = code.strip().lower()
+            kind = _ATTACK_KINDS.get(code[:1])
+            if kind:
+                parsed.append((kind, _ATTACK_MODS.get(code[1:2], "")))
         label = "Attack Roll" if tag == "atkr" else "Attack"
-        return f"{' or '.join(kinds)} {label}:" if kinds else f"{label}:"
+        if not parsed:
+            return f"{label}:"
+        mods = {mod for _, mod in parsed}
+        if len(mods) == 1:
+            kinds = list(dict.fromkeys(kind for kind, _ in parsed))
+            mod = f" {parsed[0][1]}" if parsed[0][1] else ""
+            return f"{' or '.join(kinds)}{mod} {label}:"
+        names = list(dict.fromkeys(f"{kind} {mod}".strip() for kind, mod in parsed))
+        return f"{' or '.join(names)} {label}:"
     if tag == "actSave":
         return f"{_ABILITIES.get(first.lower(), first)} Saving Throw:"
     if tag == "actSaveFail":
@@ -170,11 +182,15 @@ def _strings(value: Any) -> List[str]:
 
 def _parse_cr(raw: Any):
     xp = xp_lair = None
+    lair_cr = None
     if isinstance(raw, dict):
         xp, xp_lair = _first_int(raw.get("xp")), _first_int(raw.get("xpLair"))
+        lair_cr = raw.get("lair")  # 2014: {"cr": "14", "lair": "15"}
         raw = raw.get("cr")
     if not isinstance(raw, str) or raw not in data.CR_TABLE:
         raise ValueError(f"нет корректного cr ({raw!r})")
+    if xp_lair is None and isinstance(lair_cr, str) and lair_cr in data.CR_TABLE:
+        xp_lair = data.CR_TABLE[lair_cr][1]
     numeric, base_xp = data.CR_TABLE[raw]
     return raw, numeric, base_xp if xp is None else xp, xp_lair
 
@@ -233,6 +249,35 @@ def _parse_hp(raw: Any) -> Optional[int]:
     if isinstance(raw, dict):
         return _first_int(raw.get("average", raw.get("special")))
     return _first_int(raw)
+
+
+def extract_damage_types(value: Any) -> List[str]:
+    """Плоский список типов урона из `statblock.resist` / `immune`.
+
+    Понимает строки ("fire"), объекты 2014/2024
+    ({"resist": [...], "note": "...", "cond": true}, {"immune": [...]}) и
+    вложенные {"choose": {"from": [...]}}. Примечания и special игнорируются.
+    """
+    result: List[str] = []
+
+    def walk(item: Any) -> None:
+        if isinstance(item, str):
+            text = item.strip().lower()
+            if text and text not in result:
+                result.append(text)
+        elif isinstance(item, list):
+            for child in item:
+                walk(child)
+        elif isinstance(item, dict):
+            for key in ("resist", "immune"):
+                if key in item:
+                    walk(item[key])
+            choose = item.get("choose")
+            if isinstance(choose, dict):
+                walk(choose.get("from"))
+
+    walk(value)
+    return result
 
 
 def _has_speed(speed: Any, mode: str) -> bool:
@@ -482,6 +527,146 @@ def _alignment_matches(monster: models.Monster, token: str) -> bool:
     return 0 < len(token) <= 2 and all(letter in codes for letter in token)
 
 
+def _alignment_codes(monster: models.Monster) -> set:
+    return {code.upper() for code in monster.alignment or [] if isinstance(code, str)}
+
+
+def alignments_compatible(first: models.Monster, second: models.Monster) -> bool:
+    """Добрые (G) и злые (E) не смешиваются; N, U и прочие совместимы со всеми."""
+
+    def side(monster) -> Optional[str]:
+        codes = _alignment_codes(monster)
+        if "G" in codes and "E" not in codes:
+            return "G"
+        if "E" in codes and "G" not in codes:
+            return "E"
+        return None
+
+    one, two = side(first), side(second)
+    return not (one and two and one != two)
+
+
+# -------------------------------------------------------------------------
+# Расширенные фильтры (общие для GET /monsters/, autofill, reroll, pool-preview)
+# -------------------------------------------------------------------------
+
+EXTENDED_LIST_FILTERS = (
+    "sizes", "creature_tags", "conditions", "saves", "action_tags", "trait_tags",
+    "misc_tags", "sense_tags", "movement_tags", "damage_immunities",
+    "damage_resistances", "treasure",
+)
+EXTENDED_BOOL_FILTERS = ("has_lair", "has_bonus_action", "has_reaction", "has_telepathy")
+
+
+def _lower_set(values: Any) -> set:
+    return {v.strip().lower() for v in values or [] if isinstance(v, str) and v.strip()}
+
+
+def monster_sizes(monster: models.Monster) -> set:
+    return {part.strip().upper() for part in (monster.size or "").split("/") if part.strip()}
+
+
+def monster_creature_tags(monster: models.Monster) -> set:
+    """Подтипы из creature_tags плюс group_name (возможно, несколько через запятую)."""
+    tags = _lower_set(monster.creature_tags)
+    tags |= _lower_set((monster.group_name or "").split(","))
+    return tags
+
+
+def _combat_set(monster: models.Monster, *keys: str) -> set:
+    tags = monster.combat_tags or {}
+    result: set = set()
+    for key in keys:
+        result |= _lower_set(tags.get(key))
+    return result
+
+
+def monster_movement(monster: models.Monster) -> set:
+    block = monster.statblock or {}
+    speed = block.get("speed")
+    flags = set()
+    if monster.can_fly or _has_speed(speed, "fly"):
+        flags.add("fly")
+    if monster.can_swim or _has_speed(speed, "swim"):
+        flags.add("swim")
+    if monster.can_burrow or _has_speed(speed, "burrow"):
+        flags.add("burrow")
+    if _has_speed(speed, "climb"):
+        flags.add("climb")
+    if isinstance(speed, dict):
+        fly = speed.get("fly")
+        condition = fly.get("condition", "") if isinstance(fly, dict) else ""
+        if speed.get("canHover") or "hover" in str(condition).lower():
+            flags.add("hover")
+    if has_stealth(monster):
+        flags.add("stealth")
+    return flags
+
+
+def has_stealth(monster: models.Monster) -> bool:
+    skill = (monster.statblock or {}).get("skill")
+    return isinstance(skill, dict) and any(str(key).lower() == "stealth" for key in skill)
+
+
+def _wanted(params, name: str) -> set:
+    values = getattr(params, name, None)
+    return _lower_set(values)
+
+
+def matches_extended_filters(monster: models.Monster, params) -> bool:
+    """Внутри одной группы — ИЛИ, между группами — И. params — любой объект с атрибутами."""
+    block = monster.statblock or {}
+
+    wanted = {name: _wanted(params, name) for name in EXTENDED_LIST_FILTERS}
+    if wanted["sizes"] and not wanted["sizes"] & {s.lower() for s in monster_sizes(monster)}:
+        return False
+    if wanted["creature_tags"] and not wanted["creature_tags"] & monster_creature_tags(monster):
+        return False
+    if wanted["conditions"] and not wanted["conditions"] & _combat_set(
+        monster, "conditionInflict", "conditionInflictSpell"
+    ):
+        return False
+    for name, key in (
+        ("saves", "savingThrowForced"), ("action_tags", "actionTags"),
+        ("trait_tags", "traitTags"), ("misc_tags", "miscTags"), ("sense_tags", "senseTags"),
+    ):
+        if wanted[name] and not wanted[name] & _combat_set(monster, key):
+            return False
+    if wanted["movement_tags"] and not wanted["movement_tags"] & monster_movement(monster):
+        return False
+    if wanted["damage_immunities"] and not wanted["damage_immunities"] & set(
+        extract_damage_types(block.get("immune"))
+    ):
+        return False
+    if wanted["damage_resistances"] and not wanted["damage_resistances"] & set(
+        extract_damage_types(block.get("resist"))
+    ):
+        return False
+    if wanted["treasure"] and not wanted["treasure"] & _lower_set(monster.treasure):
+        return False
+
+    flags = {
+        "has_lair": monster.has_lair,
+        "has_bonus_action": bool(block.get("bonus")),
+        "has_reaction": bool(block.get("reaction")),
+        "has_telepathy": "TP" in {
+            t.upper() for t in (monster.combat_tags or {}).get("languageTags", [])
+            if isinstance(t, str)
+        },
+    }
+    for name, actual in flags.items():
+        expected = getattr(params, name, None)
+        if expected is not None and bool(expected) != actual:
+            return False
+    return True
+
+
+def has_extended_filters(params) -> bool:
+    return any(getattr(params, n, None) for n in EXTENDED_LIST_FILTERS) or any(
+        getattr(params, n, None) is not None for n in EXTENDED_BOOL_FILTERS
+    )
+
+
 def _passes_filters(monster: models.Monster, params) -> bool:
     tags = monster.combat_tags or {}
     if params.creature_types and monster.creature_type not in {
@@ -500,24 +685,57 @@ def _passes_filters(monster: models.Monster, params) -> bool:
         own = set(tags.get("damageTags", [])) | set(tags.get("damageTagsSpell", []))
         if not own.intersection(params.damage_tags):
             return False
-    if params.misc_tags and not set(tags.get("miscTags", [])).intersection(params.misc_tags):
-        return False
     if not params.allow_fly and monster.can_fly:
         return False
     if not params.allow_spellcasters and monster.has_spellcasting:
         return False
-    return True
+    return matches_extended_filters(monster, params)
+
+
+# Биомы, в которых допустимы водные существа через смежность
+_AQUATIC_BIOMES = {"underwater", "coastal"}
+
+
+def environment_class(
+    monster: models.Monster, environment: Optional[str], include_any: bool, adjacent_ok: bool
+) -> Optional[str]:
+    """native / any / adjacent / None — как монстр подходит биому."""
+    if not environment:
+        return "native"
+    envs = set(monster.environment or [])
+    if environment in envs:
+        return "native"
+    if include_any and "any" in envs:
+        return "any"
+    if adjacent_ok and envs & data.ADJACENT_ENVIRONMENTS.get(environment, set()):
+        # Водные существа не заходят в сухопутные биомы через смежность
+        if "underwater" in envs and environment not in _AQUATIC_BIOMES:
+            return None
+        return "adjacent"
+    return None
 
 
 def _environment_pool(monsters: list, environment: Optional[str], params, rare: bool) -> list:
-    if not environment:
-        return monsters
-    allowed = {environment}
-    if params.include_any:
-        allowed.add("any")
-    if rare and params.include_adjacent:
-        allowed |= data.ADJACENT_ENVIRONMENTS.get(environment, set())
-    return [m for m in monsters if allowed.intersection(m.environment or [])]
+    adjacent_ok = rare and params.include_adjacent
+    return [
+        m for m in monsters
+        if environment_class(m, environment, params.include_any, adjacent_ok)
+    ]
+
+
+def name_key(monster: models.Monster) -> str:
+    return monster.name.strip().lower()
+
+
+def dedupe_by_name(monsters: list) -> list:
+    """Одно имя — одна версия: при конфликте источников побеждает XMM, иначе первая."""
+    best: dict = {}
+    for monster in monsters:
+        current = best.get(name_key(monster))
+        if current is None or (monster.source == "XMM" and current.source != "XMM"):
+            best[name_key(monster)] = monster
+    keep = {id(m) for m in best.values()}
+    return [m for m in monsters if id(m) in keep]
 
 
 def normalize_environment(environment: Optional[str]) -> Optional[str]:
@@ -540,6 +758,8 @@ _COUNT_FORMULAS = [
     )
 ]
 
+_SHRINK_LADDER = ("2d6", "1d6+1", "1d4+1", "1d3")
+
 
 def count_to_formula(count: int, max_count: int, use_dice: bool) -> str:
     """Формула со средним в пределах [count-1, count] и максимумом не выше max_count."""
@@ -554,11 +774,44 @@ def count_to_formula(count: int, max_count: int, use_dice: bool) -> str:
     return str(count)
 
 
+def shrink_formula(formula: str, allowance: int) -> str:
+    """Понижает кость, пока максимум не уложится в allowance:
+    2d6 -> 1d6+1 -> 1d4+1 -> 1d3 -> фиксированное целое."""
+    dice = parse_dice(formula)
+    if dice.max <= allowance:
+        return formula
+    for step in _SHRINK_LADDER:
+        candidate = parse_dice(step)
+        if candidate.max <= allowance and candidate.max < dice.max:
+            return step
+    return str(max(1, min(allowance, round(dice.avg))))
+
+
+def enforce_creature_limit(picks: list, limit: int) -> bool:
+    """sum(max) <= limit за счёт понижения костей. False — уложиться нельзя."""
+    for _ in range(100):
+        total = sum(parse_dice(p.formula).max for p in picks)
+        if total <= limit:
+            return True
+        target = max(picks, key=lambda p: parse_dice(p.formula).max)
+        current = parse_dice(target.formula).max
+        if current <= 1:
+            return False
+        target.formula = shrink_formula(target.formula, max(1, current - (total - limit)))
+    return False
+
+
 class _Builder:
     """Собирает состав одного боевого слота."""
 
-    def __init__(self, pool, budget, difficulty, party_size, params, rng, floor_share):
+    def __init__(
+        self, pool, budget, difficulty, party_size, party_level, params, rng, floor_share,
+        native_ids=None,
+    ):
         self.pool = pool
+        self.native_ids = native_ids if native_ids is not None else {m.id for m in pool}
+        self.party_level = party_level
+        self.floor_share = floor_share
         self.budget = budget[difficulty]
         index = data.DIFFICULTIES.index(difficulty)
         previous = budget[data.DIFFICULTIES[index - 1]] if index else 0
@@ -577,6 +830,11 @@ class _Builder:
         self.min_xp = 0 if params.allow_horde else self.budget * data.MIN_XP_SHARE_PER_MONSTER
         self.use_dice = params.use_dice_counts
         self.rng = rng
+        self.by_type: dict = {}
+        for monster in pool:
+            self.by_type.setdefault(monster.creature_type, []).append(monster)
+
+    # --- общие проверки ---------------------------------------------------
 
     def usable(self, monster) -> bool:
         return 0 < monster.xp <= self.budget and monster.xp >= self.min_xp
@@ -585,14 +843,56 @@ class _Builder:
         return sum(parse_dice(p.formula).avg * p.monster.xp for p in picks)
 
     def accept(self, picks: List[Pick]) -> bool:
+        # Лимит численности — по максимальному броску всех кубиков строки
         creatures = sum(parse_dice(p.formula).max for p in picks)
-        return creatures <= self.max_creatures and self.floor <= self.total(picks) <= self.budget
+        if creatures > self.max_creatures:
+            return False
+        if any(
+            not alignments_compatible(a.monster, b.monster)
+            for a, b in itertools.combinations(picks, 2)
+        ):
+            return False
+        return self.floor <= self.total(picks) <= self.budget
 
     def fill(self, monster, xp_available: float, max_count: int) -> Optional[Pick]:
         count = min(int(xp_available // monster.xp), max_count)
         if count < 1:
             return None
         return Pick(monster, count_to_formula(count, max_count, self.use_dice))
+
+    def _sample(self, items: list, limit: int) -> list:
+        items = list(items)
+        self.rng.shuffle(items)
+        return items[:limit]
+
+    @staticmethod
+    def _name_words(monster) -> set:
+        words = re.findall(r"[a-z]+", monster.name.lower())
+        return {w for w in words if len(w) > 2 and w not in data.NAME_STOPWORDS}
+
+    def _affinity(self, leader, minion) -> Optional[int]:
+        """Чем меньше, тем лучше сочетание; None — статблоки не связаны.
+
+        Связаны только существа одной группы (group_name) или одного creature_type."""
+        if leader.group_name and leader.group_name == minion.group_name:
+            return 0
+        if leader.creature_type != minion.creature_type:
+            return None
+        if self._name_words(leader) & self._name_words(minion):
+            return 0
+        own, other = set(leader.creature_tags or []), set(minion.creature_tags or [])
+        return 1 if own & other or not (own or other) else 2
+
+    def _related(self, first, second) -> Optional[int]:
+        if first.id == second.id or not alignments_compatible(first, second):
+            return None
+        return self._affinity(first, second)
+
+    @staticmethod
+    def _misc(monster) -> set:
+        return set((monster.combat_tags or {}).get("miscTags", []))
+
+    # --- шаблоны ----------------------------------------------------------
 
     def solo(self, mains) -> Optional[List[Pick]]:
         options = [[Pick(m, "1")] for m in mains if self.usable(m)]
@@ -609,27 +909,6 @@ class _Builder:
                 options.append([pick])
         return self.rng.choice(options) if options else None
 
-    @staticmethod
-    def _name_words(monster) -> set:
-        words = re.findall(r"[a-z]+", monster.name.lower())
-        return {w for w in words if len(w) > 2 and w not in data.NAME_STOPWORDS}
-
-    def _affinity(self, leader, minion) -> Optional[int]:
-        """Чем меньше, тем лучше сочетание; None — статблоки не связаны."""
-        if leader.group_name and leader.group_name == minion.group_name:
-            return 0
-        if self._name_words(leader) & self._name_words(minion):
-            return 0
-        if leader.creature_type == minion.creature_type:
-            own, other = set(leader.creature_tags or []), set(minion.creature_tags or [])
-            if own & other or not (own or other):
-                return 1
-        first = set((leader.combat_tags or {}).get("miscTags", []))
-        second = set((minion.combat_tags or {}).get("miscTags", []))
-        if ("MA" in first and "RA" in second) or ("RA" in first and "MA" in second):
-            return 2
-        return None
-
     def leader_minions(self, mains) -> Optional[List[Pick]]:
         leaders = [m for m in mains if self.usable(m) and m.xp <= self.budget * 0.7]
         # Сначала более сильные лидеры (от 35% бюджета)
@@ -640,9 +919,10 @@ class _Builder:
             for minion in self.pool:
                 if minion.id == leader.id or not self.usable(minion):
                     continue
-                if minion.xp >= leader.xp or minion.is_legendary:
+                # Только числовое условие: без отсева по словам Captain/Boss
+                if minion.cr_numeric >= leader.cr_numeric or minion.is_legendary:
                     continue
-                tier = self._affinity(leader, minion)
+                tier = self._related(leader, minion)
                 if tier is None:
                     continue
                 pick = self.fill(minion, self.budget - leader.xp, self.max_creatures - 1)
@@ -654,22 +934,142 @@ class _Builder:
 
     def mixed(self, mains) -> Optional[List[Pick]]:
         firsts = [m for m in mains if self.usable(m) and m.xp <= self.budget * 0.6]
-        others = [m for m in self.pool if self.usable(m) and not m.is_legendary]
-        if not firsts or len(others) < 2:
+        for first in self._sample(firsts, 40):
+            others = [
+                m for m in self.pool
+                if self.usable(m) and not m.is_legendary
+                and m.cr_numeric < first.cr_numeric
+                and self._related(first, m) is not None
+            ]
+            if len(others) < 2:
+                continue
+            for _ in range(15):
+                second, third = self.rng.sample(others, 2)
+                if not alignments_compatible(second, third):
+                    continue
+                rest = self.budget - first.xp
+                b = self.fill(second, max(second.xp, rest / 2), max(1, self.max_creatures // 2 - 1))
+                if not b:
+                    continue
+                used = parse_dice(b.formula)
+                c = self.fill(third, rest - used.avg * second.xp, self.max_creatures - 1 - used.max)
+                picks = [Pick(first, "1"), b, c]
+                if c and self.accept(picks):
+                    return picks
+        return None
+
+    def duo(self, mains) -> Optional[List[Pick]]:
+        """Два сильных не-легендарных существа: один статблок x2 либо пара одного типа."""
+        tolerance = 0.05 if self.floor_share >= 0.75 else 0.15
+        options = []
+        for monster in mains:
+            if monster.is_legendary or not self.usable(monster):
+                continue
+            if abs(monster.xp / self.budget - 0.5) <= tolerance:
+                picks = [Pick(monster, "2")]
+                if self.accept(picks):
+                    options.append(picks)
+        for first in self._sample([m for m in mains if not m.is_legendary and self.usable(m)], 40):
+            for second in self.by_type.get(first.creature_type, []):
+                if (
+                    second.is_legendary or not self.usable(second)
+                    or abs(second.cr_numeric - first.cr_numeric) > 1
+                    or self._related(first, second) is None
+                ):
+                    continue
+                picks = [Pick(first, "1"), Pick(second, "1")]
+                if self.accept(picks):
+                    options.append(picks)
+        return self.rng.choice(options) if options else None
+
+    def front_back(self, mains) -> Optional[List[Pick]]:
+        """Ближники (MA, без заклинаний) + стрелки/кастеры (RA или заклинания)."""
+        fronts = [
+            m for m in mains
+            if self.usable(m) and "MA" in self._misc(m) and not m.has_spellcasting
+        ]
+        backs = [
+            m for m in self.pool
+            if self.usable(m) and not m.is_legendary
+            and ("RA" in self._misc(m) or m.has_spellcasting)
+        ]
+        options = []
+        for front in self._sample(fronts, 40):
+            for back in self._sample([b for b in backs if self._related(front, b) is not None], 15):
+                first = self.fill(front, self.budget * 0.5, self.max_creatures - 1)
+                if not first:
+                    continue
+                second = self.fill(
+                    back,
+                    self.budget - self.total([first]),
+                    self.max_creatures - parse_dice(first.formula).max,
+                )
+                if second and self.accept([first, second]):
+                    options.append([first, second])
+            if options:
+                break
+        return self.rng.choice(options) if options else None
+
+    def ambush(self, mains) -> Optional[List[Pick]]:
+        """1–2 статблока со Stealth, полётом или рытьём."""
+
+        def ambusher(monster) -> bool:
+            return has_stealth(monster) or monster.can_burrow or monster.can_fly
+
+        options = []
+        pool = [m for m in self.pool if ambusher(m) and self.usable(m)]
+        for monster in self._sample([m for m in mains if ambusher(m) and self.usable(m)], 40):
+            pick = self.fill(monster, self.budget, self.max_creatures)
+            if pick and self.accept([pick]):
+                options.append([pick])
+            for partner in self._sample([p for p in pool if self._related(monster, p) is not None], 10):
+                first = self.fill(monster, self.budget * 0.5, self.max_creatures - 1)
+                if not first:
+                    break
+                second = self.fill(
+                    partner,
+                    self.budget - self.total([first]),
+                    self.max_creatures - parse_dice(first.formula).max,
+                )
+                if second and self.accept([first, second]):
+                    options.append([first, second])
+            if len(options) >= 6:
+                break
+        return self.rng.choice(options) if options else None
+
+    def beast_master(self, mains) -> Optional[List[Pick]]:
+        """Гуманоид(ы) + XdY зверей/монстров без мировоззрения из коренного биома."""
+        if self.party_level > data.BEAST_MASTER_MAX_PARTY_LEVEL:
             return None
-        for _ in range(200):
-            first = self.rng.choice(firsts)
-            second, third = self.rng.sample(others, 2)
-            if first.id in (second.id, third.id):
-                continue
-            rest = self.budget - first.xp
-            b = self.fill(second, max(second.xp, rest / 2), max(1, self.max_creatures // 2 - 1))
-            if not b:
-                continue
-            used = parse_dice(b.formula)
-            c = self.fill(third, rest - used.avg * second.xp, self.max_creatures - 1 - used.max)
-            if c and self.accept([Pick(first, "1"), b, c]):
-                return [Pick(first, "1"), b, c]
+        beasts = [
+            m for m in self.pool
+            if m.id in self.native_ids and m.creature_type in ("beast", "monstrosity")
+            and not (_alignment_codes(m) - {"U"})
+            and self.usable(m) and not m.is_legendary
+        ]
+        masters = [
+            m for m in mains
+            if m.creature_type == "humanoid" and self.usable(m) and m.xp <= self.budget * 0.6
+        ]
+        if not beasts or not masters:
+            return None
+        counts = [1, 2]
+        self.rng.shuffle(counts)
+        for master in self._sample(masters, 40):
+            for count in counts:
+                if master.xp * count > self.budget * 0.6:
+                    continue
+                for beast in self._sample(beasts, 15):
+                    pick = self.fill(
+                        beast, self.budget - master.xp * count, self.max_creatures - count
+                    )
+                    if not pick or parse_dice(pick.formula).max < 2:
+                        continue
+                    if self.use_dice and "d" not in pick.formula:
+                        continue
+                    picks = [Pick(master, str(count)), pick]
+                    if self.accept(picks):
+                        return picks
         return None
 
 
@@ -678,8 +1078,16 @@ ARCHETYPE_TITLES = {
     "group": "Группа",
     "leader_minions": "Лидер и миньоны",
     "mixed": "Смешанный отряд",
+    "duo": "Дуэт",
+    "front_back": "Фронт и тылы",
+    "ambush": "Засада",
+    "beast_master": "Хозяин и звери",
     "single_foe": "Одиночный противник",
 }
+
+_ROTATION = [
+    "solo", "group", "leader_minions", "mixed", "duo", "front_back", "ambush", "beast_master",
+]
 
 
 class Generator:
@@ -696,32 +1104,50 @@ class Generator:
             if _passes_filters(m, params)
         ]
         self.used_mains: set = set()
-        order = ["solo", "group", "leader_minions", "mixed"]
+        self.used_names: set = set()
+        order = list(_ROTATION)
         self.rng.shuffle(order)
         self.rotation = order
         self.turn = 0
+        self.native_ids: set = set()
+
+    def reserve(self, monster: models.Monster) -> None:
+        self.used_mains.add(monster.id)
+        self.used_names.add(name_key(monster))
 
     def _candidates(self, slot: Slot) -> list:
         cap = self.party_level + (2 if slot.difficulty == "high" else 0)
         legendary_ok = slot.difficulty == "high" and self.params.allow_legendary
         pool = _environment_pool(self.monsters, self.environment, self.params, slot.rare)
-        return [
-            m
-            for m in pool
-            if m.cr_numeric <= cap
-            and (m.cr_numeric > 0 or is_swarm(m))
-            and (legendary_ok or not m.is_legendary)
-        ]
+        pool = dedupe_by_name(
+            [
+                m
+                for m in pool
+                if m.cr_numeric <= cap
+                and (m.cr_numeric > 0 or is_swarm(m))
+                and (legendary_ok or not m.is_legendary)
+            ]
+        )
+        self.native_ids = {
+            m.id for m in pool if not self.environment or self.environment in (m.environment or [])
+        }
+        return pool
 
     def _archetype_order(self, difficulty: str) -> List[str]:
         allowed = {
-            "high": ["solo", "group", "leader_minions", "mixed"],
-            "moderate": ["group", "leader_minions"],
-            "low": ["group", "leader_minions"],
+            "high": list(_ROTATION),
+            "moderate": [a for a in _ROTATION if a not in ("solo", "mixed")],
+            "low": [a for a in _ROTATION if a not in ("solo", "mixed")],
         }[difficulty]
+        if self.party_level > data.BEAST_MASTER_MAX_PARTY_LEVEL:
+            allowed = [a for a in allowed if a != "beast_master"]
         order = [name for name in self.rotation if name in allowed]
         shift = self.turn % len(order)
         order = order[shift:] + order[:shift]
+        # Если выбранный шаблон не собрался — откат на Дуэт, Группу или Соло
+        fallback = [a for a in ("duo", "group", "solo") if a in allowed]
+        head = order[0]
+        order = [head] + [a for a in fallback if a != head] + [a for a in order[1:] if a not in fallback]
         # Одиночный враг для Low/Moderate — только если ничего другого не собралось
         return order if difficulty == "high" else order + ["single_foe"]
 
@@ -729,7 +1155,10 @@ class Generator:
         """Возвращает (архетип, состав, предупреждения) или (None, [], предупреждения)."""
         pool = self._candidates(slot)
         anchors = {t.lower() for t in self.params.anchor_types or []}
-        fresh = [m for m in pool if m.id not in self.used_mains]
+        fresh = [
+            m for m in pool
+            if m.id not in self.used_mains and name_key(m) not in self.used_names
+        ]
 
         attempts = []
         if anchored and anchors:
@@ -738,19 +1167,23 @@ class Generator:
         attempts.append((pool, "пришлось повторить главного монстра"))
 
         label = f"Слот {slot.roll_min}–{slot.roll_max}"
+        limit = None if self.params.allow_horde else data.MAX_CREATURES_PER_CHARACTER * self.party_size
         for mains, note in attempts:
             for floor_share in (0.75, 0.5):
                 builder = _Builder(
-                    pool, self.budget, slot.difficulty, self.party_size,
-                    self.params, self.rng, floor_share,
+                    pool, self.budget, slot.difficulty, self.party_size, self.party_level,
+                    self.params, self.rng, floor_share, self.native_ids,
                 )
                 for archetype in self._archetype_order(slot.difficulty):
                     method = builder.solo if archetype == "single_foe" else getattr(builder, archetype)
                     picks = method(mains) if mains else None
-                    if picks:
-                        self.turn += 1
-                        self.used_mains.add(picks[0].monster.id)
-                        return archetype, picks, [f"{label}: {note}"] if note else []
+                    if not picks:
+                        continue
+                    if limit is not None and not enforce_creature_limit(picks, limit):
+                        continue
+                    self.turn += 1
+                    self.reserve(picks[0].monster)
+                    return archetype, picks, [f"{label}: {note}"] if note else []
         return None, [], [f"{label}: нет подходящих монстров под фильтры и бюджет"]
 
 
@@ -770,7 +1203,9 @@ def autofill_table(db: Session, table: models.EncounterTable, params, rng=None) 
     """Перегенерирует незаблокированные строки. Коммит делает вызывающий код."""
     generator = Generator(db, table, params, rng)
     locked = [e for e in table.entries if e.is_locked]
-    generator.used_mains.update(e.monsters[0].monster_id for e in locked if e.monsters)
+    for entry in locked:
+        if entry.monsters:
+            generator.reserve(entry.monsters[0].monster)
 
     if table.table_type == "single" and locked:
         return ["Строка заблокирована — таблица не изменена"]
@@ -811,14 +1246,16 @@ def autofill_table(db: Session, table: models.EncounterTable, params, rng=None) 
 
     db.flush()
     db.expire(table, ["entries"])
-    return warnings
+    return list(dict.fromkeys(warnings))
 
 
 def reroll_entry(db: Session, entry: models.EncounterEntry, params, rng=None) -> List[str]:
     """Заменяет состав строки. ValueError — подходящего состава нет."""
     table = entry.table
     generator = Generator(db, table, params, rng)
-    generator.used_mains.update(e.monsters[0].monster_id for e in table.entries if e.monsters)
+    for other in table.entries:
+        if other.monsters:
+            generator.reserve(other.monsters[0].monster)
     difficulty = params.difficulty or entry.target_difficulty or "moderate"
     rare = difficulty == "high" or (
         table.table_type == "hexcrawl_2d6" and entry.roll_min in (2, 3, 11, 12)
@@ -837,7 +1274,71 @@ def reroll_entry(db: Session, entry: models.EncounterEntry, params, rng=None) ->
     entry.target_difficulty = difficulty
     _apply_picks(entry, archetype, picks)
     db.flush()
-    return warnings
+    return list(dict.fromkeys(warnings))
+
+
+def pool_preview(db: Session, table: models.EncounterTable, params) -> dict:
+    """Сколько уникальных (по имени) монстров проходит фильтры, уровень и правила биомов."""
+    environment = normalize_environment(params.environment or table.environment)
+    budget = party_budget(table.party_size, table.party_level)
+    monsters = [
+        m for m in db.query(models.Monster).order_by(models.Monster.id).all()
+        if _passes_filters(m, params)
+    ]
+    rank = {"native": 0, "any": 1, "adjacent": 2}
+    best: dict = {}
+    by_difficulty = {}
+    for difficulty in data.DIFFICULTIES:
+        cap = table.party_level + (2 if difficulty == "high" else 0)
+        legendary_ok = difficulty == "high" and params.allow_legendary
+        adjacent_ok = params.include_adjacent and (
+            difficulty == "high"
+            or (table.table_type == "hexcrawl_2d6" and difficulty == "moderate")
+        )
+        names = set()
+        for m in monsters:
+            if not (
+                0 < m.xp <= budget[difficulty]
+                and m.cr_numeric <= cap
+                and (m.cr_numeric > 0 or is_swarm(m))
+                and (legendary_ok or not m.is_legendary)
+            ):
+                continue
+            cls = environment_class(m, environment, params.include_any, adjacent_ok)
+            if cls is None:
+                continue
+            key = name_key(m)
+            names.add(key)
+            if key not in best or rank[cls] < rank[best[key]]:
+                best[key] = cls
+        by_difficulty[difficulty] = len(names)
+
+    counts = {"native": 0, "any": 0, "adjacent": 0}
+    for cls in best.values():
+        counts[cls] += 1
+
+    warnings: List[str] = []
+    if not db.query(models.Monster.id).first():
+        warnings.append("База монстров пуста")
+    elif not monsters:
+        warnings.append("Ни один монстр не проходит выбранные фильтры")
+    elif not best:
+        warnings.append("Нет монстров, подходящих под уровень партии и биом")
+    if environment and monsters and best and not counts["native"]:
+        warnings.append(f"Нет монстров коренного биома «{environment}»")
+    for difficulty, number in by_difficulty.items():
+        if monsters and best and number == 0:
+            warnings.append(f"Для сложности {difficulty} не осталось монстров")
+        elif 0 < number < 3:
+            warnings.append(f"Для сложности {difficulty} очень мало монстров ({number})")
+    return {
+        "total": len(best),
+        "native_count": counts["native"],
+        "any_count": counts["any"],
+        "adjacent_count": counts["adjacent"],
+        "by_difficulty": by_difficulty,
+        "warnings": list(dict.fromkeys(warnings)),
+    }
 
 
 # =========================================================================
@@ -920,7 +1421,7 @@ def roll_table(table: models.EncounterTable, attitude_preset: str = "1d12", rng=
         table.party_level,
     )["warnings"]
     result["attitude_roll"], result["attitude"] = roll_attitude(attitude_preset, rng)
-    result["personality"] = rng.choice(data.MONSTER_PERSONALITY)
+    result["personality"] = rng.choice(data.MONSTER_PERSONALITIES)
     result["relationship"] = rng.choice(data.MONSTER_RELATIONSHIPS)
     result["distance_ft"] = roll_distance(table.environment, rng)
     return result

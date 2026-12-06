@@ -74,6 +74,18 @@ class MonsterFilters(BaseModel):
     creature_types: List[str]
     environments: List[str]
     tags: List[str]
+    sizes: List[str] = Field(default_factory=list)
+    creature_tags: List[str] = Field(default_factory=list)
+    conditions: List[str] = Field(default_factory=list)
+    saves: List[str] = Field(default_factory=list)
+    action_tags: List[str] = Field(default_factory=list)
+    trait_tags: List[str] = Field(default_factory=list)
+    misc_tags: List[str] = Field(default_factory=list)
+    sense_tags: List[str] = Field(default_factory=list)
+    movement_tags: List[str] = Field(default_factory=list)
+    damage_immunities: List[str] = Field(default_factory=list)
+    damage_resistances: List[str] = Field(default_factory=list)
+    treasure: List[str] = Field(default_factory=list)
 
 
 class ImportResult(BaseModel):
@@ -257,6 +269,22 @@ class GenerationParams(BaseModel):
     sources: Optional[List[str]] = None
     damage_tags: Optional[List[str]] = None
     misc_tags: Optional[List[str]] = None
+    # Расширенные фильтры: внутри группы — ИЛИ, между группами — И
+    sizes: Optional[List[str]] = None
+    creature_tags: Optional[List[str]] = None
+    conditions: Optional[List[str]] = None
+    saves: Optional[List[str]] = None
+    action_tags: Optional[List[str]] = None
+    trait_tags: Optional[List[str]] = None
+    sense_tags: Optional[List[str]] = None
+    movement_tags: Optional[List[str]] = None
+    damage_immunities: Optional[List[str]] = None
+    damage_resistances: Optional[List[str]] = None
+    treasure: Optional[List[str]] = None
+    has_lair: Optional[bool] = None
+    has_bonus_action: Optional[bool] = None
+    has_reaction: Optional[bool] = None
+    has_telepathy: Optional[bool] = None
     allow_legendary: bool = True  # действует только на слоты High
     allow_fly: bool = True
     allow_spellcasters: bool = True
@@ -266,6 +294,21 @@ class GenerationParams(BaseModel):
 
 class AutofillResult(BaseModel):
     table: TableOut
+    warnings: List[str]
+
+
+class PoolDifficulty(BaseModel):
+    low: int
+    moderate: int
+    high: int
+
+
+class PoolPreview(BaseModel):
+    total: int
+    native_count: int
+    any_count: int
+    adjacent_count: int
+    by_difficulty: PoolDifficulty
     warnings: List[str]
 
 
