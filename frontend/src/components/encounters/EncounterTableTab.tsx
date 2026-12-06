@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
-import { Lock, LockOpen, Pencil, Plus, RefreshCw, Settings, Trash2 } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { Check, Download, Lock, LockOpen, Pencil, Plus, RefreshCw, Settings, Trash2 } from "lucide-react";
+import { exportTableToFoundryJson, exportTableToMarkdown } from "@/lib/encounterExport";
 import {
   autofillTable,
   createTable,
@@ -285,6 +286,122 @@ function EntryRow({
 }
 
 // -------------------------------------------------------------------------
+// Экспорт
+// -------------------------------------------------------------------------
+
+function safeFileName(name: string): string {
+  const cleaned = name
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "")
+    .replace(/\s+/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "")
+    .slice(0, 80);
+  return cleaned || "encounter-table";
+}
+
+function downloadText(fileName: string, content: string, mime: string) {
+  const url = URL.createObjectURL(new Blob([content], { type: `${mime};charset=utf-8` }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = fileName;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(url);
+}
+
+function ExportMenu({ table }: { table: TableOut }) {
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (e: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  function flash(ok: boolean) {
+    setCopied(ok);
+    setFailed(!ok);
+    if (timerRef.current) clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      setCopied(false);
+      setFailed(false);
+    }, 1800);
+  }
+
+  async function copyMarkdown() {
+    try {
+      await navigator.clipboard.writeText(exportTableToMarkdown(table));
+      flash(true);
+    } catch {
+      flash(false);
+    }
+    setOpen(false);
+  }
+
+  const itemClass =
+    "w-full text-left px-3 py-1.5 text-xs text-zinc-200 hover:bg-zinc-800 cursor-pointer";
+
+  return (
+    <div ref={rootRef} className="relative">
+      <button type="button" onClick={() => setOpen(!open)} aria-haspopup="menu" aria-expanded={open} className={BTN}>
+        {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Download className="w-3.5 h-3.5" />}
+        {copied ? "Скопировано" : failed ? "Не удалось" : "Экспорт"}
+      </button>
+      {open && (
+        <div role="menu" className="absolute right-0 z-20 mt-1 w-52 rounded-xl border border-zinc-700 bg-zinc-900 py-1 shadow-lg">
+          <button type="button" role="menuitem" onClick={copyMarkdown} className={itemClass}>
+            Копировать Markdown
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={itemClass}
+            onClick={() => {
+              downloadText(`${safeFileName(table.name)}.md`, exportTableToMarkdown(table), "text/markdown");
+              setOpen(false);
+            }}
+          >
+            Скачать .md
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={itemClass}
+            onClick={() => {
+              downloadText(`${safeFileName(table.name)}.json`, exportTableToFoundryJson(table), "application/json");
+              setOpen(false);
+            }}
+          >
+            Скачать Foundry JSON
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// -------------------------------------------------------------------------
 // Рабочая область одной таблицы
 // -------------------------------------------------------------------------
 
@@ -396,9 +513,12 @@ function TableWorkspace({
             </p>
             {table.notes && <p className="text-xs text-zinc-500 whitespace-pre-wrap">{table.notes}</p>}
           </div>
-          <button type="button" onClick={() => setEditingTable(!editingTable)} aria-expanded={editingTable} className={BTN}>
-            <Settings className="w-3.5 h-3.5" /> Настройки таблицы
-          </button>
+          <div className="flex items-center gap-2">
+            <ExportMenu table={table} />
+            <button type="button" onClick={() => setEditingTable(!editingTable)} aria-expanded={editingTable} className={BTN}>
+              <Settings className="w-3.5 h-3.5" /> Настройки таблицы
+            </button>
+          </div>
         </div>
         {editingTable && (
           <TableForm
