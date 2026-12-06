@@ -684,7 +684,7 @@ export default function EncounterTableTab({ bestiaryVersion }: { bestiaryVersion
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const lock = useActionLock();
-  const filters = useMonsterFilters(bestiaryVersion);
+  const { filters, error: filtersError } = useMonsterFilters(bestiaryVersion);
 
   useEffect(() => {
     let cancelled = false;
@@ -745,6 +745,7 @@ export default function EncounterTableTab({ bestiaryVersion }: { bestiaryVersion
           </div>
         )}
         {error && <ErrorBox message={error} />}
+        {filtersError && <ErrorBox message={filtersError} />}
         {tables === null && !error && <p className="text-xs text-zinc-500">Загрузка...</p>}
         {tables?.length === 0 && <p className="text-xs text-zinc-500">Таблиц пока нет.</p>}
         <ul className="space-y-1.5 max-h-[60vh] overflow-y-auto">

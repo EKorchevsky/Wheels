@@ -127,20 +127,31 @@ export function useActionLock() {
 
 export type ActionLock = ReturnType<typeof useActionLock>;
 
-export function useMonsterFilters(version: number): MonsterFilters | null {
-  const [filters, setFilters] = useState<MonsterFilters | null>(null);
+export function useMonsterFilters(version: number): {
+  filters: MonsterFilters | null;
+  error: string | null;
+} {
+  const [state, setState] = useState<{ filters: MonsterFilters | null; error: string | null }>({
+    filters: null,
+    error: null,
+  });
   useEffect(() => {
     let cancelled = false;
     fetchMonsterFilters()
       .then((data) => {
-        if (!cancelled) setFilters(data);
+        if (!cancelled) setState({ filters: data, error: null });
       })
-      .catch((err: unknown) => console.error("Ошибка загрузки фильтров:", err));
+      .catch((err: unknown) => {
+        // Прежние фильтры остаются, чтобы списки не опустели из-за разового сбоя
+        if (!cancelled) {
+          setState((prev) => ({ ...prev, error: `Не удалось загрузить фильтры: ${errorMessage(err)}` }));
+        }
+      });
     return () => {
       cancelled = true;
     };
   }, [version]);
-  return filters;
+  return state;
 }
 
 const PAGE_SIZE = 48;
@@ -152,7 +163,7 @@ interface SearchResult {
   error: string | null;
 }
 
-/** Поиск по бестиарию с паузой ввода и подгрузкой по 30; запоздавшие ответы отбрасываются. */
+/** Поиск по бестиарию с паузой ввода и подгрузкой по PAGE_SIZE; запоздавшие ответы отбрасываются. */
 export function useMonsterSearch(query: MonsterQuery, version = 0) {
   const queryJson = JSON.stringify(query);
   const key = `${version}:${queryJson}`;
@@ -254,7 +265,13 @@ const SENSE_LABELS: Record<string, string> = {
 const MISC_LABELS: Record<string, string> = {
   AOE: "Область (AoE)", CUR: "Проклятие", MA: "Ближние атаки", RA: "Дальние атаки",
   RCH: "Досягаемость", THW: "Метательное", MW: "Ближнее оружие", RW: "Дальнее оружие",
-  HPR: "Восстановление хитов", MLW: "Ближнее оружие", RNG: "Дальний бой",
+  HPR: "Восстановление хитов", DIS: "Болезнь",
+  // Синонимы MW/RW: бэкенд сводит их к каноническим кодам, подписи — на случай старых значений
+  MLW: "Ближнее оружие", RNG: "Дальнее оружие",
+};
+const CREATURE_TAG_LABELS: Record<string, string> = {
+  chromatic: "Chromatic Dragons", metallic: "Metallic Dragons", gem: "Gem Dragons",
+  goblinoid: "Goblinoids", "any race": "Any race",
 };
 const MOVEMENT_LABELS: Record<string, string> = {
   fly: "Полёт", swim: "Плавание", burrow: "Копание", climb: "Лазание", hover: "Парение",
@@ -286,7 +303,7 @@ const DAMAGE_LABELS: Record<string, string> = {
 };
 
 const EXT_DICTS: Record<ExtListKey, Record<string, string>> = {
-  sizes: SIZE_LABELS, creature_tags: {}, conditions: CONDITION_LABELS, saves: SAVE_LABELS,
+  sizes: SIZE_LABELS, creature_tags: CREATURE_TAG_LABELS, conditions: CONDITION_LABELS, saves: SAVE_LABELS,
   action_tags: ACTION_LABELS, trait_tags: TRAIT_LABELS, misc_tags: MISC_LABELS,
   sense_tags: SENSE_LABELS, movement_tags: MOVEMENT_LABELS, damage_immunities: DAMAGE_LABELS,
   damage_resistances: DAMAGE_LABELS, treasure: TREASURE_LABELS,
@@ -303,7 +320,11 @@ export const EXT_TITLES: Record<ExtListKey, string> = {
 /** Русская подпись кода; неизвестные значения (будущие книги) показываются как есть. */
 export function extLabel(key: ExtListKey, value: string): string {
   const dict = EXT_DICTS[key];
-  return dict[value] ?? dict[value.toLowerCase()] ?? value;
+  const known = dict[value] ?? dict[value.toLowerCase()];
+  if (known) return known;
+  // Каноничные подтипы приходят в нижнем регистре — показываем с заглавной
+  if (key === "creature_tags") return value.replace(/(^|[\s-])(\p{L})/gu, (_, p, c) => p + c.toUpperCase());
+  return value;
 }
 
 export function extOptions(key: ExtListKey, filters: MonsterFilters | null): [string, string][] {
@@ -366,6 +387,92 @@ export function Chips({
           );
         })}
       </div>
+    </div>
+  );
+}
+
+export const SOURCE_PRESETS: { label: string; values: string[] }[] = [
+  { label: "2024 (XMM, MPMM)", values: ["XMM", "MPMM"] },
+  { label: "2014 (MM, VGM, MTF)", values: ["MM", "VGM", "MTF"] },
+  { label: "Homebrew", values: ["Homebrew"] },
+];
+
+/** Источники: поиск по коду, пресеты (переключатели) и мультивыбор чипами (ИЛИ между выбранными). */
+export function SourcesFilter({
+  available,
+  selected,
+  onChange,
+  searchPlaceholder = "Найти источник...",
+}: {
+  available: string[];
+  selected: string[];
+  onChange: (value: string[]) => void;
+  searchPlaceholder?: string;
+}) {
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const visible = needle ? available.filter((s) => s.toLowerCase().includes(needle)) : available;
+  const presets = SOURCE_PRESETS.map((p) => ({
+    label: p.label,
+    values: p.values.filter((v) => available.includes(v)),
+  })).filter((p) => p.values.length > 0);
+
+  const togglePreset = (values: string[]) => {
+    const all = values.every((v) => selected.includes(v));
+    onChange(
+      all
+        ? selected.filter((s) => !values.includes(s))
+        : [...selected, ...values.filter((v) => !selected.includes(v))],
+    );
+  };
+
+  if (available.length === 0 && selected.length === 0) return null;
+  return (
+    <div className="space-y-2">
+      <div className="flex flex-wrap items-center gap-2">
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={searchPlaceholder}
+          aria-label="Поиск источника"
+          className={`${INPUT} sm:max-w-xs`}
+        />
+        {selected.length > 0 && (
+          <button type="button" onClick={() => onChange([])} className={BTN}>
+            Сбросить источники ({selected.length})
+          </button>
+        )}
+      </div>
+      {presets.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {presets.map((p) => {
+            const active = p.values.every((v) => selected.includes(v));
+            return (
+              <button
+                type="button"
+                key={p.label}
+                aria-pressed={active}
+                onClick={() => togglePreset(p.values)}
+                className={`px-2 py-1 rounded-lg text-xs transition cursor-pointer ${
+                  active
+                    ? "bg-amber-500/30 text-amber-200 font-medium"
+                    : "bg-zinc-950 border border-zinc-800 text-zinc-400 hover:text-zinc-200"
+                }`}
+              >
+                {p.label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {/* Выбранные остаются видимыми, даже если не проходят поиск */}
+      <Chips
+        label={needle ? `Найдено: ${visible.length}` : `Источники (${available.length})`}
+        options={visible.map((s): [string, string] => [s, s])}
+        selected={selected}
+        onChange={onChange}
+      />
     </div>
   );
 }

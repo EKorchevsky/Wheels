@@ -5,13 +5,13 @@
 """
 
 import copy
+import functools
 import itertools
 import random
 import re
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 import backend.encounter_data as data
@@ -49,6 +49,7 @@ class Dice:
         return max(0, total + self.modifier)
 
 
+@functools.lru_cache(maxsize=1024)
 def parse_dice(formula: str) -> Dice:
     """Разбирает `XdY`, `XdY+Z`, `XdY-Z` или целое число."""
     text = re.sub(r"\s+", "", str(formula)).lower()
@@ -356,8 +357,7 @@ def build_homebrew_monster(payload) -> models.Monster:
     numeric, base_xp = data.CR_TABLE[cr]
     environment = []
     for env in payload.environments or ["any"]:
-        env = env.strip().lower()
-        env = data.ENVIRONMENT_ALIASES.get(env, env)
+        env = normalize_environment(env)
         if env and env not in environment:
             environment.append(env)
     statblock = {"sourceUrl": payload.source_url.strip()} if payload.source_url else {}
@@ -481,7 +481,7 @@ def _apply_mod(result: dict, mods: Any) -> dict:
     return result
 
 
-def _resolve_copy(raw: dict, by_key: dict, db: Optional[Session], depth: int = 0) -> dict:
+def _resolve_copy(raw: dict, by_key: dict, existing: dict, depth: int = 0) -> dict:
     """Разворачивает `_copy` (наследование статов 5e.tools). ValueError — пропустить запись."""
     spec = raw.get("_copy")
     if spec is None:
@@ -495,16 +495,10 @@ def _resolve_copy(raw: dict, by_key: dict, db: Optional[Session], depth: int = 0
 
     parent = by_key.get(key)
     if parent is not None:
-        parent = _resolve_copy(parent, by_key, db, depth + 1)
-    elif db is not None:
-        row = (
-            db.query(models.Monster)
-            .filter(
-                func.lower(models.Monster.name) == key[0],
-                func.lower(models.Monster.source) == key[1],
-            )
-            .first()
-        )
+        parent = _resolve_copy(parent, by_key, existing, depth + 1)
+    else:
+        # existing — уже загруженные монстры БД по (name.lower(), source.lower()): без запроса на каждую запись
+        row = existing.get(key)
         if row is not None and row.statblock:
             parent = _monster_to_raw(row)
     if parent is None:
@@ -521,6 +515,9 @@ def _resolve_copy(raw: dict, by_key: dict, db: Optional[Session], depth: int = 0
 def import_monsters(db: Session, records: list) -> dict:
     """Upsert по (name, source). Коммит делает вызывающий код."""
     existing = {(m.name, m.source): m for m in db.query(models.Monster).all()}
+    existing_lower: dict = {}
+    for m in existing.values():
+        existing_lower.setdefault((m.name.lower(), m.source.lower()), m)
     imported = updated = skipped = 0
     errors: List[str] = []
     seen = set()
@@ -536,7 +533,7 @@ def import_monsters(db: Session, records: list) -> dict:
             if not isinstance(raw, dict):
                 raise ValueError("запись не является объектом")
             label = f"#{index} {raw.get('name', '')}".strip()
-            fields = convert_monster(_resolve_copy(raw, by_key, db))
+            fields = convert_monster(_resolve_copy(raw, by_key, existing_lower))
             key = (fields["name"], fields["source"])
             if key in seen:
                 raise ValueError("дубликат (name, source) в файле")
@@ -776,11 +773,48 @@ def monster_sizes(monster: models.Monster) -> set:
     return {part.strip().upper() for part in (monster.size or "").split("/") if part.strip()}
 
 
+_TAG_SYNONYMS = {
+    "goblin": "goblinoid",
+    "genies": "genie",
+    "homunculi": "homunculus",
+    "shapeshifter": "shapechanger",
+}
+_DRAGON_FAMILIES = {"chromatic", "metallic", "gem"}
+
+
+def canonical_creature_tag(value: Any) -> str:
+    """Каноничный ключ подтипа: без регистра, множественного числа и слова «dragon(s)»."""
+    if not isinstance(value, str):
+        return ""
+    key = " ".join(value.lower().replace("_", " ").split())
+    if not key:
+        return ""
+    for suffix in (" dragons", " dragon"):
+        if key.endswith(suffix) and key[: -len(suffix)] in _DRAGON_FAMILIES:
+            key = key[: -len(suffix)]
+            break
+    if key in _TAG_SYNONYMS:
+        return _TAG_SYNONYMS[key]
+    if key.endswith("xes"):
+        key = key[:-2]
+    elif key.endswith("s") and not key.endswith(("ss", "us")) and len(key) > 3:
+        key = key[:-1]
+    return _TAG_SYNONYMS.get(key, key)
+
+
 def monster_creature_tags(monster: models.Monster) -> set:
-    """Подтипы из creature_tags плюс group_name (возможно, несколько через запятую)."""
-    tags = _lower_set(monster.creature_tags)
-    tags |= _lower_set((monster.group_name or "").split(","))
-    return tags
+    """Каноничные подтипы из creature_tags плюс group_name (возможно, несколько через запятую)."""
+    raw = list(monster.creature_tags or []) + (monster.group_name or "").split(",")
+    return {key for key in map(canonical_creature_tag, raw) if key}
+
+
+# Синонимы miscTags: MLW == MW (ближнее оружие), RNG == RW (дальнее оружие)
+MISC_SYNONYMS = {"mlw": "mw", "rng": "rw"}
+
+
+def canonical_misc_tag(value: Any) -> str:
+    key = value.strip().lower() if isinstance(value, str) else ""
+    return MISC_SYNONYMS.get(key, key)
 
 
 def _combat_set(monster: models.Monster, *keys: str) -> set:
@@ -820,55 +854,86 @@ def has_stealth(monster: models.Monster) -> bool:
 
 def _wanted(params, name: str) -> set:
     values = getattr(params, name, None)
+    if name == "creature_tags":
+        return {key for key in map(canonical_creature_tag, values or []) if key}
+    if name == "misc_tags":
+        return {key for key in map(canonical_misc_tag, values or []) if key}
     return _lower_set(values)
 
 
-def matches_extended_filters(monster: models.Monster, params) -> bool:
-    """Внутри одной группы — ИЛИ, между группами — И. params — любой объект с атрибутами."""
-    block = monster.statblock or {}
+# (группа фильтра, ключ в combat_tags) для простых проверок пересечения
+_COMBAT_GROUPS = (
+    ("saves", "savingThrowForced"), ("action_tags", "actionTags"),
+    ("trait_tags", "traitTags"), ("sense_tags", "senseTags"),
+)
 
-    wanted = {name: _wanted(params, name) for name in EXTENDED_LIST_FILTERS}
-    if wanted["sizes"] and not wanted["sizes"] & {s.lower() for s in monster_sizes(monster)}:
-        return False
-    if wanted["creature_tags"] and not wanted["creature_tags"] & monster_creature_tags(monster):
-        return False
-    if wanted["conditions"] and not wanted["conditions"] & _combat_set(
-        monster, "conditionInflict", "conditionInflictSpell"
-    ):
-        return False
-    for name, key in (
-        ("saves", "savingThrowForced"), ("action_tags", "actionTags"),
-        ("trait_tags", "traitTags"), ("misc_tags", "miscTags"), ("sense_tags", "senseTags"),
-    ):
-        if wanted[name] and not wanted[name] & _combat_set(monster, key):
-            return False
-    if wanted["movement_tags"] and not wanted["movement_tags"] & monster_movement(monster):
-        return False
-    if wanted["damage_immunities"] and not wanted["damage_immunities"] & set(
-        extract_damage_types(block.get("immune"))
-    ):
-        return False
-    if wanted["damage_resistances"] and not wanted["damage_resistances"] & set(
-        extract_damage_types(block.get("resist"))
-    ):
-        return False
-    if wanted["treasure"] and not wanted["treasure"] & _lower_set(monster.treasure):
-        return False
 
-    flags = {
-        "has_lair": monster.has_lair,
-        "has_bonus_action": bool(block.get("bonus")),
-        "has_reaction": bool(block.get("reaction")),
-        "has_telepathy": "TP" in {
-            t.upper() for t in (monster.combat_tags or {}).get("languageTags", [])
-            if isinstance(t, str)
-        },
-    }
-    for name, actual in flags.items():
-        expected = getattr(params, name, None)
-        if expected is not None and bool(expected) != actual:
+class ExtendedMatcher:
+    """Расширенные фильтры, разобранные один раз на запрос.
+
+    Внутри одной группы — ИЛИ, между группами — И. params — любой объект с атрибутами.
+    Экземпляр вызывается как функция: matcher(monster) -> bool.
+    """
+
+    def __init__(self, params):
+        wanted = {name: _wanted(params, name) for name in EXTENDED_LIST_FILTERS}
+        self.sizes = wanted["sizes"]
+        self.creature_tags = wanted["creature_tags"]
+        self.conditions = wanted["conditions"]
+        self.misc_tags = wanted["misc_tags"]
+        self.combat_groups = [(wanted[name], key) for name, key in _COMBAT_GROUPS if wanted[name]]
+        self.movement = wanted["movement_tags"]
+        self.immunities = wanted["damage_immunities"]
+        self.resistances = wanted["damage_resistances"]
+        self.treasure = wanted["treasure"]
+        self.flags = {
+            name: bool(expected)
+            for name in EXTENDED_BOOL_FILTERS
+            if (expected := getattr(params, name, None)) is not None
+        }
+        self.active = any(wanted.values()) or bool(self.flags)
+
+    def __call__(self, monster: models.Monster) -> bool:
+        if not self.active:
+            return True
+        block = monster.statblock or {}
+        if self.sizes and not self.sizes & {s.lower() for s in monster_sizes(monster)}:
             return False
-    return True
+        if self.creature_tags and not self.creature_tags & monster_creature_tags(monster):
+            return False
+        if self.conditions and not self.conditions & _combat_set(
+            monster, "conditionInflict", "conditionInflictSpell"
+        ):
+            return False
+        if self.misc_tags and not self.misc_tags & {
+            canonical_misc_tag(t) for t in _combat_set(monster, "miscTags")
+        }:
+            return False
+        for wanted, key in self.combat_groups:
+            if not wanted & _combat_set(monster, key):
+                return False
+        if self.movement and not self.movement & monster_movement(monster):
+            return False
+        if self.immunities and not self.immunities & set(extract_damage_types(block.get("immune"))):
+            return False
+        if self.resistances and not self.resistances & set(extract_damage_types(block.get("resist"))):
+            return False
+        if self.treasure and not self.treasure & _lower_set(monster.treasure):
+            return False
+        if self.flags:
+            actual = {
+                "has_lair": monster.has_lair,
+                "has_bonus_action": bool(block.get("bonus")),
+                "has_reaction": bool(block.get("reaction")),
+                "has_telepathy": "TP" in {
+                    t.upper() for t in (monster.combat_tags or {}).get("languageTags", [])
+                    if isinstance(t, str)
+                },
+            }
+            for name, expected in self.flags.items():
+                if bool(actual[name]) != expected:
+                    return False
+        return True
 
 
 def has_extended_filters(params) -> bool:
@@ -877,31 +942,39 @@ def has_extended_filters(params) -> bool:
     )
 
 
-def _passes_filters(monster: models.Monster, params) -> bool:
-    tags = monster.combat_tags or {}
-    if params.creature_types and monster.creature_type not in {
-        t.lower() for t in params.creature_types
-    }:
-        return False
-    if params.sources and monster.source not in params.sources:
-        return False
-    if getattr(params, "exclude_named_npc", True) and monster.is_named_npc:
-        return False
-    if params.alignments and not any(_alignment_matches(monster, a) for a in params.alignments):
-        return False
-    if params.exclude_alignments and any(
-        _alignment_matches(monster, a) for a in params.exclude_alignments
-    ):
-        return False
-    if params.damage_tags:
-        own = set(tags.get("damageTags", [])) | set(tags.get("damageTagsSpell", []))
-        if not own.intersection(params.damage_tags):
+def build_monster_filter(params):
+    """Предикат monster -> bool для autofill/reroll/pool-preview; параметры разбираются один раз."""
+    creature_types = {t.lower() for t in params.creature_types or []}
+    sources = set(params.sources or [])
+    exclude_named = getattr(params, "exclude_named_npc", True)
+    alignments = list(params.alignments or [])
+    exclude_alignments = list(params.exclude_alignments or [])
+    damage_tags = set(params.damage_tags or [])
+    extended = ExtendedMatcher(params)
+
+    def passes(monster: models.Monster) -> bool:
+        if creature_types and monster.creature_type not in creature_types:
             return False
-    if not params.allow_fly and monster.can_fly:
-        return False
-    if not params.allow_spellcasters and monster.has_spellcasting:
-        return False
-    return matches_extended_filters(monster, params)
+        if sources and monster.source not in sources:
+            return False
+        if exclude_named and monster.is_named_npc:
+            return False
+        if alignments and not any(_alignment_matches(monster, a) for a in alignments):
+            return False
+        if exclude_alignments and any(_alignment_matches(monster, a) for a in exclude_alignments):
+            return False
+        if damage_tags:
+            tags = monster.combat_tags or {}
+            own = set(tags.get("damageTags", [])) | set(tags.get("damageTagsSpell", []))
+            if not own & damage_tags:
+                return False
+        if not params.allow_fly and monster.can_fly:
+            return False
+        if not params.allow_spellcasters and monster.has_spellcasting:
+            return False
+        return extended(monster)
+
+    return passes
 
 
 # Биомы, в которых допустимы водные существа через смежность
@@ -936,18 +1009,8 @@ def _environment_pool(monsters: list, environment: Optional[str], params, rare: 
 
 
 def name_key(monster: models.Monster) -> str:
-    return monster.name.strip().lower()
-
-
-def dedupe_by_name(monsters: list) -> list:
-    """Одно имя — одна версия: при конфликте источников побеждает XMM, иначе первая."""
-    best: dict = {}
-    for monster in monsters:
-        current = best.get(name_key(monster))
-        if current is None or (monster.source == "XMM" and current.source != "XMM"):
-            best[name_key(monster)] = monster
-    keep = {id(m) for m in best.values()}
-    return [m for m in monsters if id(m) in keep]
+    """Ключ дедупликации и учёта использованных имён: без регистра и крайних пробелов."""
+    return (monster.name or "").strip().lower()
 
 
 def normalize_environment(environment: Optional[str]) -> Optional[str]:
@@ -1310,13 +1373,12 @@ class Generator:
         self.party_size = table.party_size
         self.party_level = table_level(table)
         self.environment = normalize_environment(params.environment or table.environment)
-        self.budget = party_budget(table.party_size, self.party_level)
         # Сначала все фильтры (включая sources), и только потом дедупликация
+        passes = build_monster_filter(params)
         self.monsters = [
-            m
-            for m in db.query(models.Monster).order_by(models.Monster.id).all()
-            if _passes_filters(m, params)
+            m for m in db.query(models.Monster).order_by(models.Monster.id).all() if passes(m)
         ]
+        # Дубли по имени убираются один раз здесь; при deduplicate=False остаются все версии
         if getattr(params, "deduplicate", True):
             self.monsters = deduplicate_monsters(self.monsters)
         self.used_mains: set = set()
@@ -1336,15 +1398,13 @@ class Generator:
         cap = (slot.level or self.party_level) + (2 if slot.difficulty == "high" else 0)
         legendary_ok = slot.difficulty == "high" and self.params.allow_legendary
         pool = _environment_pool(self.monsters, self.environment, self.params, slot.rare)
-        pool = dedupe_by_name(
-            [
-                m
-                for m in pool
-                if m.cr_numeric <= cap
-                and (m.cr_numeric > 0 or is_swarm(m))
-                and (legendary_ok or not m.is_legendary)
-            ]
-        )
+        pool = [
+            m
+            for m in pool
+            if m.cr_numeric <= cap
+            and (m.cr_numeric > 0 or is_swarm(m))
+            and (legendary_ok or not m.is_legendary)
+        ]
         self.native_ids = {
             m.id for m in pool if not self.environment or self.environment in (m.environment or [])
         }
@@ -1513,9 +1573,9 @@ def pool_preview(db: Session, table: models.EncounterTable, params) -> dict:
         low_level = high_level = table.party_level
     budget = party_budget(table.party_size, high_level)
     low_budget = party_budget(table.party_size, low_level)
+    passes = build_monster_filter(params)
     monsters = [
-        m for m in db.query(models.Monster).order_by(models.Monster.id).all()
-        if _passes_filters(m, params)
+        m for m in db.query(models.Monster).order_by(models.Monster.id).all() if passes(m)
     ]
     if getattr(params, "deduplicate", True):
         monsters = deduplicate_monsters(monsters)
@@ -1586,14 +1646,14 @@ SOURCE_PRIORITY = {"XMM": 1, "MPMM": 2, "MM": 3, "VGM": 4, "MTF": 5}
 
 
 def deduplicate_monsters(monsters: list) -> list:
-    """По одному монстру на lower(name): источник с наивысшим приоритетом.
+    """По одному монстру на имя (name_key): источник с наивысшим приоритетом.
 
     Остальные источники — по алфавиту; порядок входного списка (по имени) сохраняется.
     Принимает Monster или любые строки с полями name, source.
     """
     best: dict = {}
     for m in monsters:
-        key = (m.name or "").lower()
+        key = name_key(m)
         rank = (SOURCE_PRIORITY.get(m.source, 99), m.source or "")
         if key not in best or rank < best[key][0]:
             best[key] = (rank, m)

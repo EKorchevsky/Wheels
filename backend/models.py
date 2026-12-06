@@ -200,3 +200,7 @@ class EncounterEntryMonster(Base):
 
     entry = relationship("EncounterEntry", back_populates="monsters")
     monster = relationship("Monster")
+
+
+# Модели карты регистрируются в Base.metadata (для Alembic и create_all)
+from backend.map_models import HexCell, HexMap  # noqa: E402,F401

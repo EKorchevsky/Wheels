@@ -322,19 +322,6 @@ export interface RollResult {
   warnings: string[];
 }
 
-export interface EvaluateRequest {
-  party_size?: number;
-  party_level?: number;
-  monsters: EntryMonsterCreate[];
-}
-
-export interface EvaluateResult {
-  budget: Budget;
-  xp: XPRange;
-  difficulty: DifficultyRange;
-  warnings: string[];
-}
-
 // Генератор лута
 
 export type LootMode = "individual" | "hoard" | "auto";

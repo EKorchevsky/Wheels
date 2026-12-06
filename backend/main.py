@@ -7,6 +7,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.orm import Session, selectinload
@@ -17,6 +18,7 @@ import backend.schemas as schemas
 import backend.services as services
 from backend.database import get_db
 from backend.encounter_router import router as encounter_router
+from backend.map_router import MAPS_DIR, UPLOADS_ROOT, router as map_router
 
 SORTABLE_ITEM_COLUMNS = {
     "id": models.Item.id,
@@ -53,6 +55,10 @@ app.add_middleware(
 
 
 app.include_router(encounter_router)
+app.include_router(map_router)
+
+MAPS_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=str(UPLOADS_ROOT)), name="uploads")
 
 
 def validation_details(errors) -> list:

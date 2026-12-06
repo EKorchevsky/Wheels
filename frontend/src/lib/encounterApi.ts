@@ -6,8 +6,6 @@ import {
   EntryMonsterUpdate,
   EntryOut,
   EntryUpdate,
-  EvaluateRequest,
-  EvaluateResult,
   GenerationParams,
   ImportResult,
   LootGenerateRequest,
@@ -150,10 +148,6 @@ export function rerollEntry(entryId: number, params: GenerationParams): Promise<
 
 export function rollTable(tableId: number, params: RollParams): Promise<RollResult> {
   return send("POST", `/encounters/tables/${tableId}/roll`, params, "Ошибка броска по таблице");
-}
-
-export function evaluateEncounter(payload: EvaluateRequest): Promise<EvaluateResult> {
-  return send("POST", "/encounters/evaluate", payload, "Ошибка оценки боя");
 }
 
 export function generateLoot(payload: LootGenerateRequest): Promise<LootGenerateResponse> {

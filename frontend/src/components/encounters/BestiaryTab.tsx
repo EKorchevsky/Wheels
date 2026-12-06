@@ -1,8 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { ChevronDown, ChevronRight } from "lucide-react";
-import { Plus, Trash2, Upload } from "lucide-react";
+import { ChevronDown, ChevronRight, Plus, Trash2, Upload } from "lucide-react";
 import { deleteMonster, importMonsters } from "@/lib/encounterApi";
 import { ExtendedFilters, ImportResult, MonsterQuery, MonsterSortBy } from "@/types/encounters";
 import StatblockModal from "./StatblockModal";
@@ -10,6 +9,27 @@ import CreateMonsterModal from "./CreateMonsterModal";
 import MultiSelectDropdown from "./MultiSelectDropdown";
 
 type MultiKey = "creature_type" | "environment" | "source" | "tag";
+
+import {
+  biomeLabel,
+  clearExtended,
+  countSelected,
+  EXT_BOOL_KEYS,
+  EXT_BOOL_LABELS,
+  EXT_LIST_KEYS,
+  ExtChips,
+  SourcesFilter,
+  TriState,
+  BTN,
+  BTN_PRIMARY,
+  CARD,
+  Checkbox,
+  ErrorBox,
+  INPUT,
+  useActionLock,
+  useMonsterSearch,
+  useMonsterFilters,
+} from "./shared";
 
 // Быстрые группы планарных биомов (учитываются только реально существующие опции)
 const BIOME_GROUPS = [
@@ -27,25 +47,6 @@ const BIOME_GROUPS = [
     values: ["planar, astral", "planar, ethereal", "planar, feywild", "planar, shadowfell", "planar, emerald dream", "planar, twisting nether"],
   },
 ];
-import {
-  biomeLabel,
-  clearExtended,
-  countSelected,
-  EXT_BOOL_KEYS,
-  EXT_BOOL_LABELS,
-  EXT_LIST_KEYS,
-  ExtChips,
-  TriState,
-  BTN,
-  BTN_PRIMARY,
-  CARD,
-  Checkbox,
-  ErrorBox,
-  INPUT,
-  useActionLock,
-  useMonsterSearch,
-  useMonsterFilters,
-} from "./shared";
 
 const CR_OPTIONS: [string, number][] = [
   ["0", 0], ["1/8", 0.125], ["1/4", 0.25], ["1/2", 0.5],
@@ -176,7 +177,7 @@ export default function BestiaryTab({
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const remove = useActionLock();
-  const filters = useMonsterFilters(version);
+  const { filters, error: filtersError } = useMonsterFilters(version);
   const { items, total, loading, error, hasMore, loadingMore, loadMore } = useMonsterSearch(
     query,
     version,
@@ -187,7 +188,9 @@ export default function BestiaryTab({
   function patch(change: MonsterQuery) {
     setQuery((prev) => ({ ...prev, ...change }));
   }
-  const advancedCount = countSelected(query as ExtendedFilters, [...EXT_LIST_KEYS, ...EXT_BOOL_KEYS]);
+  const advancedCount =
+    countSelected(query as ExtendedFilters, [...EXT_LIST_KEYS, ...EXT_BOOL_KEYS]) +
+    (query.source?.length ?? 0);
 
   function handleDelete(id: number, name: string) {
     if (!window.confirm(`Удалить монстра «${name}»?`)) return;
@@ -201,7 +204,6 @@ export default function BestiaryTab({
   const selects: [MultiKey, string, string[], (v: string) => string][] = [
     ["creature_type", "Любой тип", filters?.creature_types ?? [], (v) => v],
     ["environment", "Любой биом", filters?.environments ?? [], biomeLabel],
-    ["source", "Любой источник", filters?.sources ?? [], (v) => v],
     ["tag", "Любой тег", filters?.tags ?? [], (v) => v],
   ];
   const flags: ["is_legendary" | "has_spellcasting" | "can_fly" | "is_named_npc", string][] = [
@@ -298,6 +300,11 @@ export default function BestiaryTab({
         </div>
         {advancedOpen && (
           <div className="space-y-3 border-t border-zinc-800 pt-3">
+            <SourcesFilter
+              available={filters?.sources ?? []}
+              selected={query.source ?? []}
+              onChange={(next) => patch({ source: next.length ? next : undefined })}
+            />
             {EXT_LIST_KEYS.map((field) => (
               <ExtChips key={field} field={field} values={query} filters={filters} onChange={patch} />
             ))}
@@ -311,7 +318,7 @@ export default function BestiaryTab({
                 />
               ))}
             </div>
-            <button type="button" onClick={() => patch(clearExtended())} className={BTN}>
+            <button type="button" onClick={() => patch({ ...clearExtended(), source: undefined })} className={BTN}>
               Сбросить расширенные
             </button>
           </div>
@@ -319,6 +326,7 @@ export default function BestiaryTab({
       </div>
 
       {error && <ErrorBox message={error} />}
+      {filtersError && <ErrorBox message={filtersError} />}
       {deleteError && <ErrorBox message={deleteError} />}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs text-zinc-500">

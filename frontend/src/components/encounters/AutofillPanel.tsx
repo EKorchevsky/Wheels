@@ -20,6 +20,7 @@ import {
   EXT_BOOL_LABELS,
   ExtChips,
   extOptions,
+  SourcesFilter,
   TriState,
   biomeLabel,
   biomeOptions,
@@ -62,7 +63,8 @@ export const DEFAULT_PARAMS: GenerationParams = {
 };
 
 const MISC_FALLBACK: [string, string][] = [
-  ["MA", "Ближние атаки"], ["RA", "Дальние атаки"], ["RCH", "Досягаемость"], ["THW", "Метательное"],
+  ["MW", "Ближнее оружие"], ["RW", "Дальнее оружие"], ["MA", "Ближние атаки"],
+  ["RA", "Дальние атаки"], ["RCH", "Досягаемость"], ["THW", "Метательное"],
 ];
 
 const COMBAT_KEYS = ["damage_tags", "conditions", "saves", "action_tags", "trait_tags", "misc_tags"];
@@ -186,7 +188,7 @@ export default function AutofillPanel({
     difficulty: tableType === "single" ? (params.difficulty ?? "moderate") : null,
   };
   const basicCount =
-    countSelected(params, ["anchor_types", "creature_types", "sizes", "sources", "alignments", "exclude_alignments"]) +
+    countSelected(params, ["anchor_types", "creature_types", "sizes", "alignments", "exclude_alignments"]) +
     (params.environment != null ? 1 : 0) +
     (tableType === "hexcrawl_2d6" && params.hexcrawl_danger !== DEFAULT_PARAMS.hexcrawl_danger ? 1 : 0) +
     flags.filter(([key]) => Boolean(params[key]) !== Boolean(DEFAULT_PARAMS[key])).length;
@@ -268,9 +270,17 @@ export default function AutofillPanel({
             {chip("anchor_types", "Тема региона (около 40% боевых слотов)", same(filters?.creature_types ?? []))}
             {chip("creature_types", "Только эти типы существ", same(filters?.creature_types ?? []))}
             {ext("sizes")}
-            {chip("sources", "Источники", same(filters?.sources ?? []))}
             {chip("alignments", "Только мировоззрения (любое из)", ALIGNMENTS)}
             {chip("exclude_alignments", "Исключить мировоззрения", ALIGNMENTS)}
+          </Accordion>
+
+          <Accordion title="Источники" count={params.sources?.length ?? 0}>
+            <SourcesFilter
+              searchPlaceholder="Поиск по коду: AitFR, XMM…"
+              available={filters?.sources ?? []}
+              selected={params.sources ?? []}
+              onChange={(value) => patch({ sources: value.length ? value : null })}
+            />
           </Accordion>
 
           <Accordion title="Бой и контроль" count={countSelected(params, COMBAT_KEYS)}>

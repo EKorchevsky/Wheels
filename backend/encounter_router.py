@@ -1,11 +1,13 @@
 """HTTP-маршруты конструктора энкаунтеров."""
 
 import json
+import threading
+import time
 from types import SimpleNamespace
-from typing import Any, List, Literal, Optional
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
-from sqlalchemy import String, cast, or_
+from sqlalchemy import String, cast, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -17,6 +19,22 @@ import backend.models as models
 from backend.database import get_db
 
 router = APIRouter()
+
+# Кэш GET /monsters/filters: сборка читает все statblock, поэтому результат держим в памяти.
+# Сбрасывается при импорте, создании и удалении монстров; отпечаток (число, max id) и TTL
+# страхуют от изменений, сделанных другим процессом.
+_FILTERS_TTL = 600.0
+_filters_lock = threading.Lock()
+_filters_cache: Optional[dict] = None
+_filters_generation = 0
+
+
+def invalidate_monster_filters() -> None:
+    global _filters_cache, _filters_generation
+    with _filters_lock:
+        _filters_cache = None
+        _filters_generation += 1
+
 
 MONSTERS = ["Monsters"]
 ENCOUNTERS = ["Encounters"]
@@ -196,6 +214,7 @@ def import_monsters(files: List[UploadFile] = File(...), db: Session = Depends(g
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Параллельный импорт, повторите запрос")
+    invalidate_monster_filters()
     return result
 
 
@@ -236,6 +255,7 @@ def create_monster(payload: schemas.MonsterCreate, db: Session = Depends(get_db)
             status_code=409,
             detail=f"Монстр «{monster.name}» ({monster.source}) уже существует",
         )
+    invalidate_monster_filters()
     db.refresh(monster)
     return monster
 
@@ -334,11 +354,13 @@ def list_monsters(
         has_reaction=has_reaction, has_telepathy=has_telepathy,
     )
     ordered = query.order_by(Monster.name, Monster.id)
-    if services.has_extended_filters(extended) or is_named_npc is not None:
+    use_extended = services.has_extended_filters(extended)
+    if use_extended or is_named_npc is not None:
         # JSON внутри statblock проверяется в Python после SQL-отбора
+        matcher = services.ExtendedMatcher(extended) if use_extended else None
         matched = [
             m for m in ordered.all()
-            if (not services.has_extended_filters(extended) or services.matches_extended_filters(m, extended))
+            if (matcher is None or matcher(m))
             and (is_named_npc is None or m.is_named_npc == is_named_npc)
         ]
         if deduplicate:
@@ -366,6 +388,22 @@ def list_monsters(
 
 @router.get("/monsters/filters", response_model=schemas.MonsterFilters, tags=MONSTERS)
 def monster_filters(db: Session = Depends(get_db)):
+    global _filters_cache
+    fingerprint = tuple(db.query(func.count(models.Monster.id), func.max(models.Monster.id)).one())
+    now = time.monotonic()
+    with _filters_lock:
+        cached, generation = _filters_cache, _filters_generation
+    if cached and cached["fingerprint"] == fingerprint and now - cached["at"] < _FILTERS_TTL:
+        return cached["value"]
+    value = _build_monster_filters(db)
+    with _filters_lock:
+        # Если за время сборки данные изменились, результат не кэшируем
+        if generation == _filters_generation:
+            _filters_cache = {"fingerprint": fingerprint, "at": now, "value": value}
+    return value
+
+
+def _build_monster_filters(db: Session) -> dict:
     Monster = models.Monster
     rows = db.query(Monster).all()
     sources, types, environments, tags = set(), set(), set(), set()
@@ -390,12 +428,7 @@ def monster_filters(db: Session = Depends(get_db)):
         for key in data.FILTERABLE_TAG_KEYS:
             tags.update(t for t in (m.combat_tags or {}).get(key, []) if isinstance(t, str))
         sizes.update(services.monster_sizes(m))
-        creature_tags.update(
-            t for t in (m.creature_tags or []) if isinstance(t, str)
-        )
-        creature_tags.update(
-            part.strip() for part in (m.group_name or "").split(",") if part.strip()
-        )
+        creature_tags.update(services.monster_creature_tags(m))
         treasure.update(t for t in (m.treasure or []) if isinstance(t, str))
         movement.update(services.monster_movement(m))
         block = m.statblock or {}
@@ -413,12 +446,16 @@ def monster_filters(db: Session = Depends(get_db)):
         "environments": sorted(environments),
         "tags": sorted(tags),
         "sizes": sorted(sizes, key=lambda s: order.get(s, 99)),
-        "creature_tags": sorted(creature_tags, key=str.lower),
+        "creature_tags": sorted(creature_tags),
         "movement_tags": [t for t in data.MOVEMENT_TAGS if t in movement],
         "treasure": sorted(treasure),
         "damage_immunities": sorted(damage_immunities),
         "damage_resistances": sorted(damage_resistances),
-        **{name: sorted(values) for name, values in combat.items()},
+        **{name: sorted(values) for name, values in combat.items() if name != "misc_tags"},
+        # MLW/RNG — синонимы MW/RW: в опциях остаются только канонические коды
+        "misc_tags": sorted({
+            t.upper() for t in map(services.canonical_misc_tag, combat["misc_tags"]) if t
+        }),
     }
 
 
@@ -446,6 +483,7 @@ def delete_monster(monster_id: int, db: Session = Depends(get_db)):
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Монстр используется и не может быть удалён")
+    invalidate_monster_filters()
     return {"ok": True}
 
 
@@ -524,10 +562,12 @@ def create_entry(table_id: int, payload: schemas.EntryCreate, db: Session = Depe
 @router.patch("/encounters/entries/{entry_id}", response_model=schemas.EntryOut, tags=ENCOUNTERS)
 def update_entry(entry_id: int, payload: schemas.EntryUpdate, db: Session = Depends(get_db)):
     entry = _load_entry(db, entry_id)
-    for field, value in payload.model_dump(exclude_unset=True).items():
-        setattr(entry, field, value)
-    if entry.roll_min > entry.roll_max:
+    changes = payload.model_dump(exclude_unset=True)
+    # Проверяем итоговый диапазон до применения изменений
+    if changes.get("roll_min", entry.roll_min) > changes.get("roll_max", entry.roll_max):
         raise HTTPException(status_code=422, detail="roll_min не может быть больше roll_max")
+    for field, value in changes.items():
+        setattr(entry, field, value)
     db.commit()
     return _entry_response(db, entry_id)
 
