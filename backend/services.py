@@ -17,6 +17,33 @@ def normalize_date(val) -> date:
     return val
 
 
+def lock_shop(db: Session, shop_id: int) -> models.Shop:
+    """Берёт строку лавки с блокировкой FOR UPDATE до конца транзакции.
+
+    Все изменения лавки и её сущностей должны начинаться с этого вызова.
+    """
+    shop = (
+        db.query(models.Shop)
+        .filter(models.Shop.id == shop_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+    if not shop:
+        raise HTTPException(status_code=404, detail="Магазин не найден")
+    return shop
+
+
+def price_from_base(base_price: float, multiplier: Optional[float]) -> int:
+    if base_price <= 0:
+        return 0
+    return max(1, int(round(base_price * float(multiplier or 1.0))))
+
+
+def base_from_price(price: int, multiplier: Optional[float]) -> float:
+    return price / float(multiplier or 1.0)
+
+
 def roll_rarity() -> str:
     r = random.randint(1, 2445)
     if r <= 2000:
@@ -119,6 +146,7 @@ def save_shop_snapshot(shop_id: int, db: Session, max_depth: int = 5) -> None:
             "item_id": inv.item_id,
             "quantity": inv.quantity,
             "price": inv.price,
+            "base_price": inv.base_price,
             "target_date": inv.target_date.isoformat() if inv.target_date else None,
             "custom_name": inv.custom_name,
             "custom_sub_category": inv.custom_sub_category,
@@ -147,6 +175,7 @@ def save_shop_snapshot(shop_id: int, db: Session, max_depth: int = 5) -> None:
     snapshot_payload = {
         "current_date": shop.current_date.isoformat(),
         "next_supply_date": shop.next_supply_date.isoformat(),
+        "price_multiplier": shop.price_multiplier,
         "inventory": inventory_dump,
         "orders": orders_dump,
     }
@@ -191,6 +220,10 @@ def restore_shop_snapshot(shop: models.Shop, db: Session) -> dict:
     shop.current_date = date.fromisoformat(state["current_date"])
     shop.next_supply_date = date.fromisoformat(state["next_supply_date"])
 
+    # У снимков, сделанных до появления поля, множитель не меняем
+    if state.get("price_multiplier") is not None:
+        shop.price_multiplier = state["price_multiplier"]
+
     db.query(models.ShopInventory).filter(models.ShopInventory.shop_id == shop.id).delete()
     db.flush()
 
@@ -203,6 +236,7 @@ def restore_shop_snapshot(shop: models.Shop, db: Session) -> dict:
                 item_id=entry["item_id"],
                 quantity=entry["quantity"],
                 price=entry["price"],
+                base_price=entry.get("base_price"),
                 target_date=(
                     date.fromisoformat(entry["target_date"])
                     if entry.get("target_date")
@@ -219,29 +253,13 @@ def restore_shop_snapshot(shop: models.Shop, db: Session) -> dict:
             if order.id not in saved_order_ids:
                 db.delete(order)
 
-        for saved_o in state["orders"]:
-            if saved_o["item_id"] not in existing_item_ids:
-                continue
-            existing_o = (
-                db.query(models.SpecialOrder)
-                .filter(models.SpecialOrder.id == saved_o["id"])
-                .first()
-            )
-            if existing_o:
-                existing_o.status = saved_o["status"]
-            else:
-                db.add(
-                    models.SpecialOrder(
-                        id=saved_o["id"],
-                        shop_id=shop.id,
-                        item_id=saved_o["item_id"],
-                        customer_name=saved_o["customer_name"],
-                        order_date=date.fromisoformat(saved_o["order_date"]),
-                        delivery_date=date.fromisoformat(saved_o["delivery_date"]),
-                        price=saved_o["price"],
-                        status=saved_o["status"],
-                    )
-                )
+        # Заказы не воссоздаём: отменённые остаются в таблице со статусом cancelled,
+        # а отсутствующие удалены окончательно (вместе с предметом каталога или
+        # прежней версией отмены).
+        saved_statuses = {o["id"]: o["status"] for o in state["orders"]}
+        for order in db.query(models.SpecialOrder).filter(models.SpecialOrder.shop_id == shop.id).all():
+            if order.id in saved_statuses and order.status != "cancelled":
+                order.status = saved_statuses[order.id]
 
     db.add(
         models.ShopLog(
@@ -374,7 +392,8 @@ def trigger_caravan_arrival(
             qty = random.randint(1, 3) if chosen.is_consumable else 1
 
             price_variance = random.uniform(0.9, 1.2)
-            item_price = max(1, int(round(chosen.base_price * mult * price_variance)))
+            base_price = chosen.base_price * price_variance
+            item_price = price_from_base(base_price, mult)
             custom_name, custom_sub_category = resolve_template_item(chosen)
 
             db.add(
@@ -384,6 +403,7 @@ def trigger_caravan_arrival(
                     target_date=curr,
                     quantity=qty,
                     price=item_price,
+                    base_price=base_price,
                     custom_name=custom_name,
                     custom_sub_category=custom_sub_category,
                 )

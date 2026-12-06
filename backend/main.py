@@ -176,9 +176,12 @@ def delete_catalog_item(item_id: int, db: Session = Depends(get_db)):
     if not item:
         raise HTTPException(status_code=404, detail="Предмет не найден")
 
+    # Блокируем все лавки в порядке id, чтобы не пересечься с их операциями
+    shops = db.query(models.Shop).order_by(models.Shop.id).with_for_update().all()
+
     db.query(models.ShopInventory).filter(models.ShopInventory.item_id == item_id).delete()
 
-    for shop in db.query(models.Shop).all():
+    for shop in shops:
         blacklist = list(shop.blacklisted_items or [])
         if item_id in blacklist:
             blacklist.remove(item_id)
@@ -310,9 +313,7 @@ def get_shop(shop_id: int, db: Session = Depends(get_db)):
 
 @app.delete("/shops/{shop_id}", tags=["Shops"])
 def delete_shop(shop_id: int, db: Session = Depends(get_db)):
-    shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
-    if not shop:
-        raise HTTPException(status_code=404, detail="Магазин не найден")
+    shop = services.lock_shop(db, shop_id)
 
     shop_name = shop.name
     db.delete(shop)
@@ -326,9 +327,7 @@ def toggle_shop_blacklist(
     payload: schemas.ToggleBlacklistPayload,
     db: Session = Depends(get_db),
 ):
-    shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
-    if not shop:
-        raise HTTPException(status_code=404, detail="Магазин не найден")
+    shop = services.lock_shop(db, shop_id)
 
     current_list = list(shop.blacklisted_items or [])
     if payload.item_id in current_list:
@@ -344,9 +343,7 @@ def toggle_shop_blacklist(
 
 @app.post("/shops/{shop_id}/next-day", tags=["Shops"])
 def advance_shop_day(shop_id: int, db: Session = Depends(get_db)):
-    shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
-    if not shop:
-        raise HTTPException(status_code=404, detail="Магазин не найден")
+    shop = services.lock_shop(db, shop_id)
 
     services.save_shop_snapshot(shop_id=shop.id, db=db, max_depth=5)
 
@@ -367,9 +364,7 @@ def advance_shop_day(shop_id: int, db: Session = Depends(get_db)):
 
 @app.post("/shops/{shop_id}/prev-day", tags=["Shops"])
 def prev_day(shop_id: int, db: Session = Depends(get_db)):
-    shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
-    if not shop:
-        raise HTTPException(status_code=404, detail="Магазин не найден")
+    shop = services.lock_shop(db, shop_id)
 
     return services.restore_shop_snapshot(shop, db)
 
@@ -380,9 +375,7 @@ def update_price_multiplier(
     payload: schemas.ShopUpdatePrice,
     db: Session = Depends(get_db),
 ):
-    shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
-    if not shop:
-        raise HTTPException(status_code=404, detail="Магазин не найден")
+    shop = services.lock_shop(db, shop_id)
 
     old_multiplier = (
         float(shop.price_multiplier)
@@ -390,7 +383,6 @@ def update_price_multiplier(
         else 1.0
     )
     new_multiplier = max(0.1, float(payload.price_multiplier))
-    ratio = new_multiplier / old_multiplier
     shop.price_multiplier = new_multiplier
 
     current_items = (
@@ -401,7 +393,9 @@ def update_price_multiplier(
     for inv in current_items:
         if inv.custom_name and inv.custom_name.startswith("[Заказ:"):
             continue
-        inv.price = max(1, int(round(inv.price * ratio)))
+        if inv.base_price is None:
+            inv.base_price = services.base_from_price(inv.price, old_multiplier)
+        inv.price = services.price_from_base(inv.base_price, new_multiplier)
 
     db.commit()
     db.refresh(shop)
@@ -419,18 +413,18 @@ def add_item_to_shop(
     payload: schemas.AddShopItemPayload,
     db: Session = Depends(get_db),
 ):
-    shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
-    if not shop:
-        raise HTTPException(status_code=404, detail="Магазин не найден")
+    shop = services.lock_shop(db, shop_id)
 
     item = db.query(models.Item).filter(models.Item.id == payload.item_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Предмет не найден в каталоге")
 
-    final_price = payload.custom_price
-    if final_price is None:
-        mult = shop.price_multiplier or 1.0
-        final_price = max(1, int(round(item.base_price * mult)))
+    if payload.custom_price is None:
+        base_price = float(item.base_price)
+        final_price = services.price_from_base(base_price, shop.price_multiplier)
+    else:
+        final_price = payload.custom_price
+        base_price = services.base_from_price(final_price, shop.price_multiplier)
 
     existing = (
         db.query(models.ShopInventory)
@@ -445,6 +439,7 @@ def add_item_to_shop(
     if existing and not payload.custom_name and not payload.custom_sub_category:
         existing.quantity += payload.quantity
         existing.price = final_price
+        existing.base_price = base_price
     else:
         db.add(
             models.ShopInventory(
@@ -453,6 +448,7 @@ def add_item_to_shop(
                 target_date=shop.current_date,
                 quantity=payload.quantity,
                 price=final_price,
+                base_price=base_price,
                 custom_name=payload.custom_name,
                 custom_sub_category=payload.custom_sub_category,
             )
@@ -473,9 +469,7 @@ def add_item_to_shop(
 
 @app.post("/shops/{shop_id}/inventory/{inventory_id}/sell", tags=["Inventory"])
 def sell_shop_item(shop_id: int, inventory_id: int, db: Session = Depends(get_db)):
-    shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
-    if not shop:
-        raise HTTPException(status_code=404, detail="Магазин не найден")
+    shop = services.lock_shop(db, shop_id)
 
     inv = (
         db.query(models.ShopInventory)
@@ -509,22 +503,38 @@ def sell_shop_item(shop_id: int, inventory_id: int, db: Session = Depends(get_db
     return services.get_shop_data(shop_id=shop.id, db=db)
 
 
-@app.patch("/inventory/{inventory_id}", tags=["Inventory"])
-def update_inventory_item(
-    inventory_id: int,
-    payload: schemas.InventoryUpdate,
-    db: Session = Depends(get_db),
-):
+def lock_inventory(db: Session, inventory_id: int):
+    """Блокирует лавку товара и только после этого читает сам товар."""
+    not_found = HTTPException(status_code=404, detail="Товар не найден на витрине")
+    shop_id = (
+        db.query(models.ShopInventory.shop_id)
+        .filter(models.ShopInventory.id == inventory_id)
+        .scalar()
+    )
+    if shop_id is None:
+        raise not_found
+    shop = services.lock_shop(db, shop_id)
     inv_item = (
         db.query(models.ShopInventory)
         .filter(models.ShopInventory.id == inventory_id)
         .first()
     )
     if not inv_item:
-        raise HTTPException(status_code=404, detail="Товар не найден на витрине")
+        raise not_found
+    return shop, inv_item
+
+
+@app.patch("/inventory/{inventory_id}", tags=["Inventory"])
+def update_inventory_item(
+    inventory_id: int,
+    payload: schemas.InventoryUpdate,
+    db: Session = Depends(get_db),
+):
+    shop, inv_item = lock_inventory(db, inventory_id)
 
     if payload.price is not None:
         inv_item.price = payload.price
+        inv_item.base_price = services.base_from_price(payload.price, shop.price_multiplier)
     if payload.quantity is not None:
         if payload.quantity <= 0:
             db.delete(inv_item)
@@ -539,13 +549,7 @@ def update_inventory_item(
 
 @app.delete("/inventory/{inventory_id}", tags=["Inventory"])
 def delete_inventory_item(inventory_id: int, db: Session = Depends(get_db)):
-    inv_item = (
-        db.query(models.ShopInventory)
-        .filter(models.ShopInventory.id == inventory_id)
-        .first()
-    )
-    if not inv_item:
-        raise HTTPException(status_code=404, detail="Товар не найден на витрине")
+    shop, inv_item = lock_inventory(db, inventory_id)
 
     db.delete(inv_item)
     db.commit()
@@ -561,7 +565,10 @@ def delete_inventory_item(inventory_id: int, db: Session = Depends(get_db)):
 def get_shop_orders(shop_id: int, db: Session = Depends(get_db)):
     orders = (
         db.query(models.SpecialOrder)
-        .filter(models.SpecialOrder.shop_id == shop_id)
+        .filter(
+            models.SpecialOrder.shop_id == shop_id,
+            models.SpecialOrder.status != "cancelled",
+        )
         .order_by(models.SpecialOrder.delivery_date.asc())
         .all()
     )
@@ -586,9 +593,7 @@ def create_special_order(
     payload: schemas.CreateOrderPayload,
     db: Session = Depends(get_db),
 ):
-    shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
-    if not shop:
-        raise HTTPException(status_code=404, detail="Магазин не найден")
+    shop = services.lock_shop(db, shop_id)
 
     item = db.query(models.Item).filter(models.Item.id == payload.item_id).first()
     if not item:
@@ -625,6 +630,7 @@ def create_special_order(
 
 @app.delete("/shops/{shop_id}/orders/{order_id}", tags=["Orders"])
 def cancel_special_order(shop_id: int, order_id: int, db: Session = Depends(get_db)):
+    services.lock_shop(db, shop_id)
     order = (
         db.query(models.SpecialOrder)
         .filter(
@@ -633,9 +639,9 @@ def cancel_special_order(shop_id: int, order_id: int, db: Session = Depends(get_
         )
         .first()
     )
-    if not order:
+    if not order or order.status == "cancelled":
         raise HTTPException(status_code=404, detail="Заказ не найден")
 
-    db.delete(order)
+    order.status = "cancelled"
     db.commit()
     return {"status": "ok"}

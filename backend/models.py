@@ -65,6 +65,8 @@ class ShopInventory(Base):
     target_date = Column(Date, nullable=False)
     quantity = Column(Integer, default=1)
     price = Column(Integer, nullable=False)
+    # Цена при множителе 1.0, без округления. NULL у старых записей и спецзаказов.
+    base_price = Column(Float, nullable=True)
     custom_name = Column(String, nullable=True)
     custom_sub_category = Column(String, nullable=True)
 
