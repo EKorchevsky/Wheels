@@ -230,6 +230,7 @@ export function fetchItemsPaginated(params: {
   rarity?: string;
   sort_by?: string;
   sort_asc?: boolean;
+  blacklisted_in_shop?: number;
 }): Promise<PaginatedItemsResponse> {
   const query = new URLSearchParams();
   if (params.page) query.set("page", params.page.toString());
@@ -240,20 +241,15 @@ export function fetchItemsPaginated(params: {
   if (params.sort_by) query.set("sort_by", params.sort_by);
   if (params.sort_asc !== undefined) query.set("sort_asc", params.sort_asc.toString());
 
+  if (params.blacklisted_in_shop !== undefined) {
+    query.set("blacklisted_in_shop", params.blacklisted_in_shop.toString());
+  }
+
   return request<PaginatedItemsResponse>(
     `/items/?${query.toString()}`,
     { cache: "no-store" },
     "Ошибка загрузки предметов",
   );
-}
-
-export async function fetchAllItems(): Promise<CatalogItem[]> {
-  const data = await request<PaginatedItemsResponse>(
-    "/items/?limit=1000",
-    { cache: "no-store" },
-    "Ошибка загрузки каталога",
-  );
-  return data.items || [];
 }
 
 export function createItem(data: ItemCreatePayload): Promise<CatalogItem> {

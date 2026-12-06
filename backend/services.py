@@ -5,10 +5,13 @@ from typing import Optional, Tuple
 
 from fastapi import HTTPException
 from sqlalchemy import or_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 import backend.models as models
 import backend.schemas as schemas
+
+
+MAX_LOG_ENTRIES = 100
 
 
 def normalize_date(val) -> date:
@@ -89,6 +92,7 @@ def get_shop_data(shop_id: int, db: Session) -> dict:
 
     inv_records = (
         db.query(models.ShopInventory)
+        .options(selectinload(models.ShopInventory.item))
         .filter(models.ShopInventory.shop_id == shop.id)
         .all()
     )
@@ -112,9 +116,16 @@ def get_shop_data(shop_id: int, db: Session) -> dict:
             "source_url": item.source_url,
         })
 
+    recent_logs = (
+        db.query(models.ShopLog)
+        .filter(models.ShopLog.shop_id == shop.id)
+        .order_by(models.ShopLog.id.desc())
+        .limit(MAX_LOG_ENTRIES)
+        .all()
+    )
     logs_data = [
         {"id": log.id, "date": str(log.date), "message": log.message}
-        for log in sorted(shop.logs, key=lambda entry: entry.id, reverse=True)
+        for log in recent_logs
     ]
 
     return {
@@ -288,6 +299,7 @@ def trigger_caravan_arrival(
     # 1. Ротация старых предметов (спецзаказы не трогаем)
     current_inv = (
         db.query(models.ShopInventory)
+        .options(selectinload(models.ShopInventory.item))
         .filter(models.ShopInventory.shop_id == shop.id)
         .all()
     )
@@ -424,6 +436,7 @@ def simulate_npc_purchases(shop: models.Shop, db: Session) -> None:
     """С вероятностью 70% местный житель покупает 1 товар за день."""
     all_inv = (
         db.query(models.ShopInventory)
+        .options(selectinload(models.ShopInventory.item))
         .filter(models.ShopInventory.shop_id == shop.id)
         .all()
     )
@@ -461,6 +474,7 @@ def process_pending_orders(shop: models.Shop, db: Session) -> None:
     shop_curr = normalize_date(shop.current_date)
     orders = (
         db.query(models.SpecialOrder)
+        .options(selectinload(models.SpecialOrder.item))
         .filter(
             models.SpecialOrder.shop_id == shop.id,
             models.SpecialOrder.status == "pending",
@@ -471,7 +485,7 @@ def process_pending_orders(shop: models.Shop, db: Session) -> None:
     for order in orders:
         if normalize_date(order.delivery_date) <= shop_curr:
             order.status = "ready"
-            item = db.query(models.Item).filter(models.Item.id == order.item_id).first()
+            item = order.item
             item_name = item.name if item else "Заказной предмет"
 
             db.add(

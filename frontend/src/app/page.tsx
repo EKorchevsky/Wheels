@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Ban,
   Calendar,
@@ -29,7 +29,6 @@ import {
   createSpecialOrder,
   deleteInventoryItem,
   deleteShop,
-  fetchAllItems,
   fetchShop,
   fetchShopOrders,
   fetchShopsList,
@@ -41,6 +40,7 @@ import {
   updateInventoryItem,
   updatePriceMultiplier,
 } from "@/lib/api";
+import CatalogResults from "@/components/CatalogResults";
 
 const DEFAULT_CATEGORIES = [
   "Оружие",
@@ -71,11 +71,12 @@ export default function ShopPage() {
   const [shopId, setShopId] = useState<number | null>(null);
   const [shop, setShop] = useState<Shop | null>(null);
   const [selectedMultiplier, setSelectedMultiplier] = useState<string>("1.0");
-  const [loading, setLoading] = useState<boolean>(false);
+  const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const shopIdRef = useRef<number | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Каталог и фильтры витрины
-  const [catalogItems, setCatalogItems] = useState<CatalogItem[]>([]);
   const [availableCategories, setAvailableCategories] = useState<string[]>(DEFAULT_CATEGORIES);
   const [selectedCategory, setSelectedCategory] = useState<string>("Все");
 
@@ -88,9 +89,10 @@ export default function ShopPage() {
   const [showBlacklistModal, setShowBlacklistModal] = useState(false);
 
   // Спецзаказы
-  const [orders, setOrders] = useState<SpecialOrder[]>([]);
+  const [ordersState, setOrdersState] = useState<{ shopId: number; list: SpecialOrder[] } | null>(null);
   const [showOrdersModal, setShowOrdersModal] = useState(false);
-  const [orderItemId, setOrderItemId] = useState<number | "">("");
+  const [orderItem, setOrderItem] = useState<CatalogItem | null>(null);
+  const [orderSearch, setOrderSearch] = useState("");
   const [orderCustomer, setOrderCustomer] = useState("Партия");
   const [orderDays, setOrderDays] = useState(7);
 
@@ -104,7 +106,13 @@ export default function ShopPage() {
   const [baseMultiplier, setBaseMultiplier] = useState(1.0);
   const [selectedAllowedCats, setSelectedAllowedCats] = useState<string[]>(DEFAULT_CATEGORIES);
 
+  useLayoutEffect(() => {
+    shopIdRef.current = shopId;
+  }, [shopId]);
+
+  // Запоздавшие ответы по другой лавке отбрасываются
   const applyShop = useCallback((data: Shop) => {
+    if (data.id !== shopIdRef.current) return;
     setShop(data);
     setSelectedMultiplier(Number(data.price_multiplier ?? 1.0).toFixed(1));
   }, []);
@@ -119,23 +127,10 @@ export default function ShopPage() {
     }
   }, []);
 
-  const loadShop = useCallback(async (id: number) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await fetchShop(id);
-      applyShop(data);
-    } catch (err: unknown) {
-      setError(getErrorMessage(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [applyShop]);
-
   const loadOrders = useCallback(async (id: number) => {
     try {
-      const data = await fetchShopOrders(id);
-      setOrders(data);
+      const list = await fetchShopOrders(id);
+      if (id === shopIdRef.current) setOrdersState({ shopId: id, list });
     } catch (err: unknown) {
       console.error("Ошибка загрузки заказов:", err);
     }
@@ -182,8 +177,8 @@ export default function ShopPage() {
       });
 
     fetchShopOrders(shopId)
-      .then((data) => {
-        if (!cancelled) setOrders(data);
+      .then((list) => {
+        if (!cancelled) setOrdersState({ shopId, list });
       })
       .catch((err: unknown) => {
         if (!cancelled) console.error("Ошибка загрузки заказов:", err);
@@ -200,69 +195,70 @@ export default function ShopPage() {
     );
   }
 
-  async function ensureCatalogLoaded(): Promise<CatalogItem[]> {
-    const items = await fetchAllItems();
-    setCatalogItems(items);
-    return items;
+  const orders = ordersState && ordersState.shopId === shopId ? ordersState.list : [];
+  const isShopReady = shop !== null && shop.id === shopId;
+  const locked = busy || !isShopReady;
+  const loading = shopId !== null && !isShopReady && !error;
+
+  function selectShop(id: number | null) {
+    shopIdRef.current = id;
+    setShopId(id);
+    setShop(null);
+    setError(null);
+    setSelectedCategory("Все");
+    setOrderItem(null);
   }
 
-  async function openAddModal() {
+  // Один изменяющий запрос за раз; ref отсекает двойной клик до перерисовки
+  async function runAction(action: () => Promise<void>, onError: (message: string) => void = alert) {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy(true);
     try {
-      await ensureCatalogLoaded();
-      setShowAddModal(true);
+      await action();
     } catch (err: unknown) {
-      alert("Не удалось загрузить каталог: " + getErrorMessage(err));
+      onError(getErrorMessage(err));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
     }
   }
 
-  async function openBlacklistModal() {
-    try {
-      if (catalogItems.length === 0) {
-        await ensureCatalogLoaded();
-      }
-      setShowBlacklistModal(true);
-    } catch (err: unknown) {
-      alert("Не удалось загрузить каталог: " + getErrorMessage(err));
-    }
-  }
-
-  async function openOrdersModal() {
-    try {
-      if (catalogItems.length === 0) {
-        await ensureCatalogLoaded();
-      }
-      setShowOrdersModal(true);
-    } catch (err: unknown) {
-      alert("Не удалось загрузить каталог для заказов: " + getErrorMessage(err));
-    }
+  // Действие над открытой лавкой: не выполняется, пока на экране не выбранная лавка
+  async function runShopAction(
+    action: (current: Shop) => Promise<void>,
+    onError?: (message: string) => void,
+  ) {
+    if (!shop || shop.id !== shopIdRef.current) return;
+    await runAction(() => action(shop), onError);
   }
 
   async function handleCreateOrder(e: React.FormEvent) {
     e.preventDefault();
-    if (!shop || !orderItemId) return;
-    try {
-      await createSpecialOrder(shop.id, {
-        item_id: Number(orderItemId),
-        customer_name: orderCustomer,
-        days_to_deliver: Number(orderDays),
-      });
-      setOrderItemId("");
-      await loadOrders(shop.id);
-      const updatedShop = await fetchShop(shop.id);
-      setShop(updatedShop);
-    } catch (err: unknown) {
-      alert("Ошибка оформления заказа: " + getErrorMessage(err));
-    }
+    if (!orderItem) return;
+    await runShopAction(
+      async (current) => {
+        await createSpecialOrder(current.id, {
+          item_id: orderItem.id,
+          customer_name: orderCustomer,
+          days_to_deliver: Number(orderDays),
+        });
+        setOrderItem(null);
+        await loadOrders(current.id);
+        applyShop(await fetchShop(current.id));
+      },
+      (message) => alert("Ошибка оформления заказа: " + message),
+    );
   }
 
   async function handleCancelOrder(orderId: number) {
-    if (!shop) return;
-    try {
-      await cancelSpecialOrder(shop.id, orderId);
-      await loadOrders(shop.id);
-    } catch (err: unknown) {
-      alert("Ошибка отмены заказа: " + getErrorMessage(err));
-    }
+    await runShopAction(
+      async (current) => {
+        await cancelSpecialOrder(current.id, orderId);
+        await loadOrders(current.id);
+      },
+      (message) => alert("Ошибка отмены заказа: " + message),
+    );
   }
 
   function copyMarkdownToClipboard() {
@@ -284,109 +280,80 @@ export default function ShopPage() {
   }
 
   async function handleQuickSell(inventoryId: number) {
-    if (!shop) return;
-    try {
-      const updated = await sellShopItem(shop.id, inventoryId);
-      setShop(updated);
-    } catch (err: unknown) {
-      alert(getErrorMessage(err));
-    }
+    await runShopAction(async (current) => {
+      applyShop(await sellShopItem(current.id, inventoryId));
+    });
   }
 
   async function handleAddItem(itemId: number) {
-    if (!shop) return;
-    try {
-      const updated = await addItemToShop(shop.id, {
-        item_id: itemId,
-        quantity: addQty,
-      });
-      setShop(updated);
+    await runShopAction(async (current) => {
+      applyShop(await addItemToShop(current.id, { item_id: itemId, quantity: addQty }));
       setShowAddModal(false);
       setAddQty(1);
-    } catch (err: unknown) {
-      alert(getErrorMessage(err));
-    }
+    });
   }
 
   async function handleToggleBlacklist(itemId: number, e: React.MouseEvent) {
     e.stopPropagation();
-    if (!shop) return;
-    try {
-      const res = await toggleShopBlacklist(shop.id, itemId);
-      setShop({
-        ...shop,
-        blacklisted_items: res.blacklisted_items,
-      });
-    } catch (err: unknown) {
-      alert("Ошибка изменения черного списка: " + getErrorMessage(err));
-    }
+    await runShopAction(
+      async (current) => {
+        const res = await toggleShopBlacklist(current.id, itemId);
+        setShop((prev) =>
+          prev && prev.id === current.id
+            ? { ...prev, blacklisted_items: res.blacklisted_items }
+            : prev,
+        );
+      },
+      (message) => alert("Ошибка изменения черного списка: " + message),
+    );
   }
 
   async function handleDeleteShop() {
-    if (!shop) return;
-    if (!window.confirm(`Вы уверены, что хотите удалить магазин "${shop.name}"?`)) {
-      return;
-    }
-
-    try {
-      await deleteShop(shop.id);
-      const remainingShops = shopsList.filter((s) => s.id !== shop.id);
-      setShopsList(remainingShops);
-      if (remainingShops.length > 0) {
-        setSelectedCategory("Все");
-        setShopId(remainingShops[0].id);
-      } else {
-        setShopId(null);
-        setShop(null);
-        setOrders([]);
+    await runShopAction(async (current) => {
+      if (!window.confirm(`Вы уверены, что хотите удалить магазин "${current.name}"?`)) {
+        return;
       }
-    } catch (err: unknown) {
-      alert(getErrorMessage(err));
-    }
+      await deleteShop(current.id);
+      const remainingShops = shopsList.filter((s) => s.id !== current.id);
+      setShopsList(remainingShops);
+      selectShop(remainingShops.length > 0 ? remainingShops[0].id : null);
+    });
   }
 
   async function handleNextDay() {
-    if (!shop) return;
-    setError(null);
-    try {
-      const data = await nextDay(shop.id);
-      applyShop(data);
-      await loadOrders(shop.id);
-    } catch (err: unknown) {
-      setError(getErrorMessage(err));
-    }
+    await runShopAction(async (current) => {
+      setError(null);
+      applyShop(await nextDay(current.id));
+      await loadOrders(current.id);
+    }, setError);
   }
 
   async function handlePrevDay() {
-    if (!shop) return;
-    setError(null);
-    try {
-      const data = await prevDay(shop.id);
-      applyShop(data);
-      await loadOrders(shop.id);
-    } catch (err: unknown) {
-      setError(getErrorMessage(err));
-    }
+    await runShopAction(async (current) => {
+      setError(null);
+      applyShop(await prevDay(current.id));
+      await loadOrders(current.id);
+    }, setError);
   }
 
   async function handleMultiplierChange(valStr: string) {
-    if (!shop) return;
-    setSelectedMultiplier(valStr);
-    try {
-      const data = await updatePriceMultiplier(shop.id, parseFloat(valStr));
-      applyShop(data);
-    } catch (err: unknown) {
-      setError(getErrorMessage(err));
-    }
+    await runShopAction(
+      async (current) => {
+        setSelectedMultiplier(valStr);
+        applyShop(await updatePriceMultiplier(current.id, parseFloat(valStr)));
+      },
+      (message) => {
+        setError(message);
+        setSelectedMultiplier(Number(shop?.price_multiplier ?? 1.0).toFixed(1));
+      },
+    );
   }
 
   async function handleDeleteItem(inventoryId: number) {
-    try {
+    await runShopAction(async (current) => {
       await deleteInventoryItem(inventoryId);
-      if (shop) await loadShop(shop.id);
-    } catch (err: unknown) {
-      alert(getErrorMessage(err));
-    }
+      applyShop(await fetchShop(current.id));
+    });
   }
 
   async function handleEditPrice(inventoryId: number, currentPrice: number) {
@@ -398,12 +365,10 @@ export default function ShopPage() {
       return;
     }
 
-    try {
+    await runShopAction(async (current) => {
       await updateInventoryItem(inventoryId, { price: newPrice });
-      if (shop) await loadShop(shop.id);
-    } catch (err: unknown) {
-      alert(getErrorMessage(err));
-    }
+      applyShop(await fetchShop(current.id));
+    });
   }
 
   async function handleEditQuantity(inventoryId: number, currentQty: number) {
@@ -415,12 +380,10 @@ export default function ShopPage() {
       return;
     }
 
-    try {
+    await runShopAction(async (current) => {
       await updateInventoryItem(inventoryId, { quantity: newQty });
-      if (shop) await loadShop(shop.id);
-    } catch (err: unknown) {
-      alert(getErrorMessage(err));
-    }
+      applyShop(await fetchShop(current.id));
+    });
   }
 
   async function handleCreateShopSubmit(e: React.FormEvent) {
@@ -430,26 +393,26 @@ export default function ShopPage() {
       return;
     }
 
-    try {
-      const created = await createShop({
-        name: newShopName,
-        city: newShopCity,
-        allowed_categories: selectedAllowedCats,
-        total_slots: Number(newShopSlots),
-        consumable_ratio: Number(consumablesPercent),
-        price_multiplier: Number(baseMultiplier),
-        supply_interval_days: Number(supplyIntervalDays),
-      });
+    await runAction(
+      async () => {
+        const created = await createShop({
+          name: newShopName,
+          city: newShopCity,
+          allowed_categories: selectedAllowedCats,
+          total_slots: Number(newShopSlots),
+          consumable_ratio: Number(consumablesPercent),
+          price_multiplier: Number(baseMultiplier),
+          supply_interval_days: Number(supplyIntervalDays),
+        });
 
-      setShowCreateModal(false);
-      setNewShopName("");
-      setBaseMultiplier(1.0);
-      await loadShopsList();
-      setSelectedCategory("Все");
-      setShopId(created.id);
-    } catch (err: unknown) {
-      alert(`Ошибка создания лавки:\n${getErrorMessage(err)}`);
-    }
+        setShowCreateModal(false);
+        setNewShopName("");
+        setBaseMultiplier(1.0);
+        await loadShopsList();
+        selectShop(created.id);
+      },
+      (message) => alert(`Ошибка создания лавки:\n${message}`),
+    );
   }
 
   const categories = ["Все", ...Array.from(new Set(shop?.items?.map((i) => i.category) || []))];
@@ -468,10 +431,8 @@ export default function ShopPage() {
           {shopsList.length > 0 ? (
             <select
               value={shopId || ""}
-              onChange={(e) => {
-                setSelectedCategory("Все");
-                setShopId(Number(e.target.value));
-              }}
+              onChange={(e) => selectShop(Number(e.target.value))}
+              disabled={busy}
               className="bg-zinc-900 border border-zinc-800 rounded-xl px-4 py-2 font-semibold text-xl outline-none text-zinc-100 hover:border-zinc-700 transition cursor-pointer"
             >
               {shopsList.map((s) => (
@@ -498,7 +459,8 @@ export default function ShopPage() {
             <button
               type="button"
               onClick={handleDeleteShop}
-              className="bg-zinc-900 border border-zinc-800 hover:border-red-800/80 hover:bg-red-950/30 text-zinc-500 hover:text-red-400 p-2.5 rounded-xl transition cursor-pointer"
+              disabled={locked}
+              className="bg-zinc-900 border border-zinc-800 hover:border-red-800/80 hover:bg-red-950/30 text-zinc-500 hover:text-red-400 p-2.5 rounded-xl transition cursor-pointer disabled:opacity-40"
               title="Удалить текущий магазин"
             >
               <Trash2 className="w-5 h-5" />
@@ -511,7 +473,8 @@ export default function ShopPage() {
           <button
             type="button"
             onClick={handlePrevDay}
-            className="p-1.5 hover:bg-zinc-800 rounded-lg transition cursor-pointer"
+            disabled={locked}
+            className="p-1.5 hover:bg-zinc-800 rounded-lg transition cursor-pointer disabled:opacity-40"
             title="Предыдущий день"
           >
             <ChevronLeft className="w-5 h-5" />
@@ -523,7 +486,8 @@ export default function ShopPage() {
           <button
             type="button"
             onClick={handleNextDay}
-            className="p-1.5 hover:bg-zinc-800 rounded-lg transition cursor-pointer"
+            disabled={locked}
+            className="p-1.5 hover:bg-zinc-800 rounded-lg transition cursor-pointer disabled:opacity-40"
             title="Следующий день"
           >
             <ChevronRight className="w-5 h-5" />
@@ -537,6 +501,7 @@ export default function ShopPage() {
           <select
             value={selectedMultiplier}
             onChange={(e) => handleMultiplierChange(e.target.value)}
+            disabled={locked}
             className="bg-zinc-800 border border-zinc-700 rounded px-2 py-1 outline-none text-amber-300 font-semibold cursor-pointer"
           >
             <option value="0.5">0.5x (-50%)</option>
@@ -569,8 +534,8 @@ export default function ShopPage() {
               </h2>
               <button
                 type="button"
-                onClick={openAddModal}
-                disabled={!shop}
+                onClick={() => setShowAddModal(true)}
+                disabled={locked}
                 className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40"
               >
                 <PlusCircle className="w-3.5 h-3.5 text-emerald-400" />
@@ -578,8 +543,8 @@ export default function ShopPage() {
               </button>
               <button
                 type="button"
-                onClick={openBlacklistModal}
-                disabled={!shop}
+                onClick={() => setShowBlacklistModal(true)}
+                disabled={locked}
                 className="bg-red-950/40 hover:bg-red-900/50 text-red-300 border border-red-800/60 px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40"
               >
                 <Ban className="w-3.5 h-3.5 text-red-400" />
@@ -601,8 +566,8 @@ export default function ShopPage() {
                 </button>
                 <button
                   type="button"
-                  onClick={openOrdersModal}
-                  disabled={!shop}
+                  onClick={() => setShowOrdersModal(true)}
+                  disabled={locked}
                   className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40"
                 >
                   <Clock className="w-3.5 h-3.5 text-amber-400" />
@@ -666,7 +631,8 @@ export default function ShopPage() {
                     <button
                       type="button"
                       onClick={() => handleEditPrice(item.inventory_id, item.price)}
-                      className="text-xs font-mono font-medium shrink-0 text-amber-400 hover:text-amber-300 flex items-center gap-1 bg-zinc-950/60 px-1.5 py-0.5 rounded border border-zinc-800 hover:border-amber-500/50 cursor-pointer"
+                      disabled={locked}
+                      className="text-xs font-mono font-medium shrink-0 text-amber-400 hover:text-amber-300 flex items-center gap-1 bg-zinc-950/60 px-1.5 py-0.5 rounded border border-zinc-800 hover:border-amber-500/50 cursor-pointer disabled:opacity-40"
                       title="Изменить цену"
                     >
                       {item.price} зм
@@ -687,7 +653,8 @@ export default function ShopPage() {
                     <button
                       type="button"
                       onClick={() => handleEditQuantity(item.inventory_id, item.quantity)}
-                      className="text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer"
+                      disabled={locked}
+                      className="text-xs text-zinc-400 hover:text-zinc-200 transition cursor-pointer disabled:opacity-40"
                       title="Изменить количество"
                     >
                       Кол-во: <strong className="text-zinc-200">{item.quantity}</strong>
@@ -696,8 +663,9 @@ export default function ShopPage() {
                     <button
                       type="button"
                       onClick={() => handleQuickSell(item.inventory_id)}
+                      disabled={locked}
                       title="Продать 1 шт. игрокам"
-                      className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 py-1 rounded text-xs flex items-center gap-1 transition cursor-pointer"
+                      className="bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 py-1 rounded text-xs flex items-center gap-1 transition cursor-pointer disabled:opacity-40"
                     >
                       <ShoppingBag className="w-3 h-3" />
                       Продать
@@ -706,7 +674,8 @@ export default function ShopPage() {
                     <button
                       type="button"
                       onClick={() => handleDeleteItem(item.inventory_id)}
-                      className="text-zinc-500 hover:text-red-400 transition p-1 cursor-pointer"
+                      disabled={locked}
+                      className="text-zinc-500 hover:text-red-400 transition p-1 cursor-pointer disabled:opacity-40"
                       title="Удалить с полки"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -885,7 +854,8 @@ export default function ShopPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 bg-zinc-100 hover:bg-white text-zinc-950 font-medium rounded-lg transition cursor-pointer"
+                  disabled={busy}
+                  className="px-5 py-2 bg-zinc-100 hover:bg-white text-zinc-950 font-medium rounded-lg transition cursor-pointer disabled:opacity-40"
                 >
                   Сгенерировать лавку
                 </button>
@@ -932,9 +902,8 @@ export default function ShopPage() {
             </div>
 
             <div className="overflow-y-auto flex-1 space-y-1 pr-1 max-h-[50vh]">
-              {catalogItems
-                .filter((ci) => ci.name.toLowerCase().includes(catalogSearch.toLowerCase()))
-                .map((ci) => {
+              <CatalogResults search={catalogSearch} emptyText="Ничего не найдено">
+                {(results) => results.map((ci) => {
                   const isBanned = Boolean(shop?.blacklisted_items?.includes(ci.id));
                   return (
                     <div
@@ -965,7 +934,8 @@ export default function ShopPage() {
                         <button
                           type="button"
                           onClick={(e) => handleToggleBlacklist(ci.id, e)}
-                          className={`p-1.5 rounded border transition cursor-pointer ${
+                          disabled={locked}
+                          className={`p-1.5 rounded border transition cursor-pointer disabled:opacity-40 ${
                             isBanned
                               ? "bg-red-900/40 border-red-700 text-red-400 hover:bg-red-900/70"
                               : "bg-zinc-900 border-zinc-700 text-zinc-500 hover:text-red-400 hover:border-red-900/50"
@@ -981,6 +951,7 @@ export default function ShopPage() {
                     </div>
                   );
                 })}
+              </CatalogResults>
             </div>
           </div>
         </div>
@@ -1011,14 +982,14 @@ export default function ShopPage() {
             </p>
 
             <div className="overflow-y-auto flex-1 space-y-1.5 pr-1 max-h-[50vh]">
-              {!blacklistedCount ? (
-                <div className="text-center text-zinc-500 py-8 text-xs">
-                  В этой лавке нет запрещенных предметов
-                </div>
-              ) : (
-                catalogItems
-                  .filter((ci) => shop?.blacklisted_items?.includes(ci.id))
-                  .map((ci) => (
+              {shop && (
+                <CatalogResults
+                  search=""
+                  blacklistShopId={shop.id}
+                  reloadKey={shop.blacklisted_items.join(",")}
+                  emptyText="В этой лавке нет запрещенных предметов"
+                >
+                  {(results) => results.map((ci) => (
                     <div
                       key={ci.id}
                       className="flex items-center justify-between p-2.5 rounded-lg bg-zinc-950 border border-red-900/30 text-xs"
@@ -1032,12 +1003,14 @@ export default function ShopPage() {
                       <button
                         type="button"
                         onClick={(e) => handleToggleBlacklist(ci.id, e)}
-                        className="bg-zinc-900 hover:bg-zinc-800 text-red-400 border border-zinc-800 hover:border-red-800/50 px-2.5 py-1 rounded transition text-xs cursor-pointer"
+                        disabled={locked}
+                        className="bg-zinc-900 hover:bg-zinc-800 text-red-400 border border-zinc-800 hover:border-red-800/50 px-2.5 py-1 rounded transition text-xs cursor-pointer disabled:opacity-40"
                       >
                         Разбанить
                       </button>
                     </div>
-                  ))
+                  ))}
+                </CatalogResults>
               )}
             </div>
           </div>
@@ -1066,30 +1039,50 @@ export default function ShopPage() {
               onSubmit={handleCreateOrder}
               className="bg-zinc-950 p-3 rounded-xl border border-zinc-800 grid grid-cols-1 md:grid-cols-4 gap-2 text-xs"
             >
-              <select
-                required
-                value={orderItemId}
-                onChange={(e) => setOrderItemId(e.target.value ? Number(e.target.value) : "")}
-                className="bg-zinc-900 border border-zinc-800 rounded px-2 py-1.5 text-zinc-200 outline-none md:col-span-2 cursor-pointer"
-              >
-                <option value="">Выберите предмет из каталога...</option>
-                {catalogItems.map((ci) => (
-                  <option key={ci.id} value={ci.id}>
-                    {ci.name} ({ci.rarity}) —{" "}
-                    {Math.round(ci.base_price * (shop?.price_multiplier || 1.0))} зм
-                  </option>
-                ))}
-              </select>
+              <div className="md:col-span-4 space-y-1">
+                <input
+                  type="text"
+                  placeholder="Поиск предмета в каталоге..."
+                  value={orderSearch}
+                  onChange={(e) => setOrderSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.preventDefault();
+                  }}
+                  className="w-full bg-zinc-900 border border-zinc-800 rounded px-2 py-1.5 text-white outline-none"
+                />
+                <div className="max-h-32 overflow-y-auto space-y-1">
+                  <CatalogResults search={orderSearch} emptyText="Ничего не найдено">
+                    {(results) => results.map((ci) => (
+                      <button
+                        type="button"
+                        key={ci.id}
+                        onClick={() => setOrderItem(ci)}
+                        className={`w-full text-left rounded border px-2 py-1 cursor-pointer ${
+                          orderItem?.id === ci.id
+                            ? "border-amber-500/60 bg-amber-500/10 text-amber-200"
+                            : "border-zinc-800 bg-zinc-900 text-zinc-300 hover:border-zinc-700"
+                        }`}
+                      >
+                        {ci.name} ({ci.rarity}) —{" "}
+                        {Math.round(ci.base_price * (shop?.price_multiplier || 1.0))} зм
+                      </button>
+                    ))}
+                  </CatalogResults>
+                </div>
+                <div className="text-zinc-500">
+                  Выбрано: <span className="text-zinc-200">{orderItem?.name ?? "ничего"}</span>
+                </div>
+              </div>
 
               <input
                 type="text"
                 placeholder="Имя заказчика"
                 value={orderCustomer}
                 onChange={(e) => setOrderCustomer(e.target.value)}
-                className="bg-zinc-900 border border-zinc-800 rounded px-2 py-1.5 text-white outline-none"
+                className="md:col-span-2 bg-zinc-900 border border-zinc-800 rounded px-2 py-1.5 text-white outline-none"
               />
 
-              <div className="flex gap-1">
+              <div className="md:col-span-2 flex gap-1">
                 <input
                   type="number"
                   min="1"
@@ -1101,7 +1094,8 @@ export default function ShopPage() {
                 />
                 <button
                   type="submit"
-                  className="flex-1 bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold rounded px-2 transition cursor-pointer"
+                  disabled={locked || !orderItem}
+                  className="flex-1 bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold rounded px-2 transition cursor-pointer disabled:opacity-40"
                 >
                   Заказ
                 </button>
@@ -1143,7 +1137,8 @@ export default function ShopPage() {
                       <button
                         type="button"
                         onClick={() => handleCancelOrder(o.id)}
-                        className="text-zinc-500 hover:text-red-400 p-1 transition cursor-pointer"
+                        disabled={locked}
+                        className="text-zinc-500 hover:text-red-400 p-1 transition cursor-pointer disabled:opacity-40"
                         title="Отменить заказ"
                       >
                         <X className="w-4 h-4" />

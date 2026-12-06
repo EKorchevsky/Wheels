@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 from sqlalchemy import text
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
 import backend.models as models
@@ -98,6 +98,7 @@ def get_items(
     rarity: Optional[str] = None,
     sort_by: str = "name",
     sort_asc: bool = True,
+    blacklisted_in_shop: Optional[int] = None,
     db: Session = Depends(get_db),
 ):
     safe_page = max(1, page)
@@ -111,10 +112,20 @@ def get_items(
     if rarity and rarity != "Все":
         query = query.filter(models.Item.rarity == rarity)
 
+    if blacklisted_in_shop is not None:
+        # Только предметы из чёрного списка указанной лавки
+        shop = db.query(models.Shop).filter(models.Shop.id == blacklisted_in_shop).first()
+        if not shop:
+            raise HTTPException(status_code=404, detail="Магазин не найден")
+        query = query.filter(models.Item.id.in_(shop.blacklisted_items or []))
+
     total = query.count()
 
     sort_column = SORTABLE_ITEM_COLUMNS.get(sort_by, models.Item.name)
-    query = query.order_by(sort_column.asc() if sort_asc else sort_column.desc())
+    # id вторым ключом: без него страницы с одинаковыми значениями могут пересекаться
+    query = query.order_by(
+        sort_column.asc() if sort_asc else sort_column.desc(), models.Item.id.asc()
+    )
 
     offset = (safe_page - 1) * safe_limit
     items = query.offset(offset).limit(safe_limit).all()
@@ -559,6 +570,7 @@ def delete_inventory_item(inventory_id: int, db: Session = Depends(get_db)):
 def get_shop_orders(shop_id: int, db: Session = Depends(get_db)):
     orders = (
         db.query(models.SpecialOrder)
+        .options(selectinload(models.SpecialOrder.item))
         .filter(
             models.SpecialOrder.shop_id == shop_id,
             models.SpecialOrder.status != "cancelled",
