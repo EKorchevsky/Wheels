@@ -1,9 +1,10 @@
 """HTTP-маршруты конструктора энкаунтеров."""
 
+import json
 from types import SimpleNamespace
-from typing import Any, List, Optional
+from typing import Any, List, Literal, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from sqlalchemy import String, cast, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
@@ -167,11 +168,29 @@ def _entry_response(db: Session, entry_id: int) -> dict:
 
 
 @router.post("/monsters/import", response_model=schemas.ImportResult, tags=MONSTERS)
-def import_monsters(payload: Any = Body(...), db: Session = Depends(get_db)):
-    records = payload.get("monster") if isinstance(payload, dict) else payload
-    if not isinstance(records, list):
-        raise HTTPException(status_code=400, detail='Ожидается {"monster": [...]} или массив')
+def import_monsters(files: List[UploadFile] = File(...), db: Session = Depends(get_db)):
+    """Пакетный импорт: все файлы объединяются в один список, чтобы `_copy` работал между файлами."""
+    records: list = []
+    file_errors: List[str] = []
+    processed = 0
+    for upload in files:
+        name = upload.filename or "(без имени)"
+        try:
+            payload = json.loads(upload.file.read().decode("utf-8-sig"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            file_errors.append(f"{name}: невалидный JSON ({exc})")
+            continue
+        items = payload.get("monster") if isinstance(payload, dict) else payload
+        if not isinstance(items, list):
+            file_errors.append(f'{name}: ожидается {{"monster": [...]}} или массив')
+            continue
+        records.extend(items)
+        processed += 1
+    if processed == 0:
+        raise HTTPException(status_code=400, detail="; ".join(file_errors) or "Файлы не переданы")
     result = services.import_monsters(db, records)
+    result["files_processed"] = processed
+    result["errors"] = file_errors + result["errors"]
     try:
         db.commit()
     except IntegrityError:
@@ -186,12 +205,39 @@ def _json_contains(column, value: str):
     return cast(column, String).like(f'%"{escaped}"%', escape="\\")
 
 
+def _json_prefix(column, prefix: str):
+    """Элемент JSON-массива, начинающийся с prefix."""
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return cast(column, String).like(f'%"{escaped}%', escape="\\")
+
+
 def _split(values: Optional[List[str]]) -> Optional[List[str]]:
     """Принимает и повторяющиеся параметры, и значения через запятую."""
     if not values:
         return None
     result = [part.strip() for value in values for part in value.split(",") if part.strip()]
     return result or None
+
+
+@router.post(
+    "/monsters/", response_model=schemas.MonsterFull, status_code=201, tags=MONSTERS
+)
+def create_monster(payload: schemas.MonsterCreate, db: Session = Depends(get_db)):
+    try:
+        monster = services.build_homebrew_monster(payload)
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error))
+    db.add(monster)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=f"Монстр «{monster.name}» ({monster.source}) уже существует",
+        )
+    db.refresh(monster)
+    return monster
 
 
 @router.get("/monsters/", response_model=schemas.MonsterPage, tags=MONSTERS)
@@ -201,14 +247,14 @@ def list_monsters(
     search: Optional[str] = None,
     cr_min: Optional[float] = None,
     cr_max: Optional[float] = None,
-    creature_type: Optional[str] = None,
-    environment: Optional[str] = None,
-    source: Optional[str] = None,
+    creature_type: Optional[List[str]] = Query(None),
+    environment: Optional[List[str]] = Query(None),
+    source: Optional[List[str]] = Query(None),
     is_legendary: Optional[bool] = None,
     has_spellcasting: Optional[bool] = None,
     can_fly: Optional[bool] = None,
     alignment: Optional[str] = None,
-    tag: Optional[str] = None,
+    tag: Optional[List[str]] = Query(None),
     sizes: Optional[List[str]] = Query(None),
     creature_tags: Optional[List[str]] = Query(None),
     conditions: Optional[List[str]] = Query(None),
@@ -225,6 +271,10 @@ def list_monsters(
     has_bonus_action: Optional[bool] = None,
     has_reaction: Optional[bool] = None,
     has_telepathy: Optional[bool] = None,
+    deduplicate: bool = True,
+    is_named_npc: Optional[bool] = None,
+    sort_by: Literal["name", "cr", "type", "size"] = "name",
+    sort_dir: Literal["asc", "desc"] = "asc",
     db: Session = Depends(get_db),
 ):
     Monster = models.Monster
@@ -235,13 +285,20 @@ def list_monsters(
         query = query.filter(Monster.cr_numeric >= cr_min)
     if cr_max is not None:
         query = query.filter(Monster.cr_numeric <= cr_max)
-    if creature_type:
-        query = query.filter(Monster.creature_type == creature_type.lower())
-    if environment:
-        value = services.normalize_environment(environment)
-        query = query.filter(_json_contains(Monster.environment, value))
-    if source:
-        query = query.filter(Monster.source == source)
+    # Внутри одного фильтра — ИЛИ, между фильтрами — И. Источник отбирается в SQL до дедупликации
+    if types := _split(creature_type):
+        query = query.filter(Monster.creature_type.in_([t.lower() for t in types]))
+    # Биомы вроде «planar, air» содержат запятую — по ней не режем, только повторяющиеся параметры
+    if envs := [n for e in (environment or []) if (n := services.normalize_environment(e))]:
+        env_clauses = []
+        for env in dict.fromkeys(envs):
+            env_clauses.append(_json_contains(Monster.environment, env))
+            if "," not in env:
+                # «planar» отбирает все «planar, *»
+                env_clauses.append(_json_prefix(Monster.environment, f"{env}, "))
+        query = query.filter(or_(*env_clauses))
+    if sources := _split(source):
+        query = query.filter(Monster.source.in_(sources))
     for column, flag in (
         (Monster.is_legendary, is_legendary),
         (Monster.has_spellcasting, has_spellcasting),
@@ -255,12 +312,16 @@ def list_monsters(
         letters = code if len(code) <= 2 else [code]
         for letter in letters:
             query = query.filter(_json_contains(Monster.alignment, letter))
-    if tag:
+    if tags := _split(tag):
         query = query.filter(
-            or_(
-                _json_contains(Monster.creature_tags, tag),
-                *[_json_contains(Monster.combat_tags[key], tag) for key in data.FILTERABLE_TAG_KEYS],
-            )
+            or_(*[
+                cond
+                for t in tags
+                for cond in (
+                    _json_contains(Monster.creature_tags, t),
+                    *[_json_contains(Monster.combat_tags[key], t) for key in data.FILTERABLE_TAG_KEYS],
+                )
+            ])
         )
 
     extended = SimpleNamespace(
@@ -273,16 +334,34 @@ def list_monsters(
         has_reaction=has_reaction, has_telepathy=has_telepathy,
     )
     ordered = query.order_by(Monster.name, Monster.id)
-    if services.has_extended_filters(extended):
-        # Сложные условия (JSON внутри statblock) проверяются в Python после SQL-отбора
-        matched = [m for m in ordered.all() if services.matches_extended_filters(m, extended)]
+    if services.has_extended_filters(extended) or is_named_npc is not None:
+        # JSON внутри statblock проверяется в Python после SQL-отбора
+        matched = [
+            m for m in ordered.all()
+            if (not services.has_extended_filters(extended) or services.matches_extended_filters(m, extended))
+            and (is_named_npc is None or m.is_named_npc == is_named_npc)
+        ]
+        if deduplicate:
+            matched = services.deduplicate_monsters(matched)
+        matched = services.sort_monsters(matched, sort_by, sort_dir)
         return {
             "items": matched[offset:offset + limit], "total": len(matched),
             "limit": limit, "offset": offset,
         }
-    total = query.count()
-    items = ordered.offset(offset).limit(limit).all()
-    return {"items": items, "total": total, "limit": limit, "offset": offset}
+    # Сортировка и дубли — по лёгким столбцам, полные записи грузятся только для страницы
+    rows = ordered.with_entities(
+        Monster.id, Monster.name, Monster.source, Monster.cr_numeric,
+        Monster.creature_type, Monster.size,
+    ).all()
+    if deduplicate:
+        rows = services.deduplicate_monsters(rows)
+    rows = services.sort_monsters(rows, sort_by, sort_dir)
+    page_ids = [r.id for r in rows[offset:offset + limit]]
+    by_id = {m.id: m for m in db.query(Monster).filter(Monster.id.in_(page_ids)).all()}
+    return {
+        "items": [by_id[i] for i in page_ids], "total": len(rows),
+        "limit": limit, "offset": offset,
+    }
 
 
 @router.get("/monsters/filters", response_model=schemas.MonsterFilters, tags=MONSTERS)
@@ -346,6 +425,28 @@ def monster_filters(db: Session = Depends(get_db)):
 @router.get("/monsters/{monster_id}", response_model=schemas.MonsterFull, tags=MONSTERS)
 def get_monster(monster_id: int, db: Session = Depends(get_db)):
     return _get_monster(db, monster_id)
+
+
+@router.delete("/monsters/{monster_id}", tags=MONSTERS)
+def delete_monster(monster_id: int, db: Session = Depends(get_db)):
+    monster = _get_monster(db, monster_id)
+    used = (
+        db.query(models.EncounterEntryMonster.id)
+        .filter(models.EncounterEntryMonster.monster_id == monster_id)
+        .count()
+    )
+    if used:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Монстр используется в слотах таблиц ({used}); сначала уберите его оттуда",
+        )
+    db.delete(monster)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Монстр используется и не может быть удалён")
+    return {"ok": True}
 
 
 # -------------------------------------------------------------------------

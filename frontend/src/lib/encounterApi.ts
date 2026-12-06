@@ -14,6 +14,7 @@ import {
   LootGenerateResponse,
   MonsterFilters,
   MonsterFull,
+  MonsterCreate,
   MonsterPage,
   MonsterQuery,
   PoolPreviewResponse,
@@ -44,8 +45,23 @@ function get<T>(path: string, fallback: string): Promise<T> {
 
 // Монстры
 
-export function importMonsters(payload: unknown): Promise<ImportResult> {
-  return send("POST", "/monsters/import", payload, "Ошибка импорта монстров");
+export function importMonsters(files: File[]): Promise<ImportResult> {
+  const form = new FormData();
+  files.forEach((file) => form.append("files", file, file.name));
+  // Content-Type выставит браузер вместе с boundary
+  return request<ImportResult>(
+    "/monsters/import",
+    { method: "POST", body: form },
+    "Ошибка импорта монстров",
+  );
+}
+
+export function createMonster(payload: MonsterCreate): Promise<MonsterFull> {
+  return send("POST", "/monsters/", payload, "Не удалось создать монстра");
+}
+
+export function deleteMonster(id: number): Promise<{ ok: boolean }> {
+  return send("DELETE", `/monsters/${id}`, undefined, "Не удалось удалить монстра");
 }
 
 export function fetchMonsters(params: MonsterQuery): Promise<MonsterPage> {

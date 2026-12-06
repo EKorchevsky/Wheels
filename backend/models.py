@@ -131,6 +131,11 @@ class Monster(Base):
     combat_tags = Column(JSONType, nullable=False, default=dict)
     statblock = Column(JSONType, nullable=False, default=dict)
 
+    @property
+    def is_named_npc(self) -> bool:
+        sb = self.statblock
+        return isinstance(sb, dict) and bool(sb.get("isNpc") or sb.get("isNamedCreature"))
+
 
 class EncounterTable(Base):
     __tablename__ = "encounter_tables"

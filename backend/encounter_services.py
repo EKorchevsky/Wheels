@@ -4,12 +4,14 @@
 Функции принимают объект random.Random, чтобы результат можно было воспроизвести.
 """
 
+import copy
 import itertools
 import random
 import re
 from dataclasses import dataclass
 from typing import Any, List, Optional
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 import backend.encounter_data as data
@@ -303,8 +305,9 @@ def convert_monster(raw: dict) -> dict:
     size = raw.get("size")
     environment = []
     for env in _strings(raw.get("environment")):
-        env = env.lower()
-        environment.append(data.ENVIRONMENT_ALIASES.get(env, env))
+        env = normalize_environment(env)
+        if env and env not in environment:
+            environment.append(env)
     groups = _strings(raw.get("group"))
 
     return {
@@ -335,12 +338,197 @@ def convert_monster(raw: dict) -> dict:
     }
 
 
+_SIZE_CODES = {
+    "tiny": "T", "small": "S", "medium": "M", "large": "L", "huge": "H", "gargantuan": "G",
+}
+
+
+def _cr_key(value: float) -> str:
+    for key, (numeric, _xp) in data.CR_TABLE.items():
+        if abs(numeric - value) < 1e-9:
+            return key
+    raise ValueError("CR должен быть 0, 0.125, 0.25, 0.5 или целым от 1 до 30")
+
+
+def build_homebrew_monster(payload) -> models.Monster:
+    """Создаёт Monster из ручной формы; xp считается по CR, если не передан."""
+    cr = _cr_key(payload.cr)
+    numeric, base_xp = data.CR_TABLE[cr]
+    environment = []
+    for env in payload.environments or ["any"]:
+        env = env.strip().lower()
+        env = data.ENVIRONMENT_ALIASES.get(env, env)
+        if env and env not in environment:
+            environment.append(env)
+    statblock = {"sourceUrl": payload.source_url.strip()} if payload.source_url else {}
+    if payload.is_named_npc:
+        statblock.update({"isNpc": True, "isNamedCreature": True})
+    return models.Monster(
+        name=payload.name,
+        source=payload.source,
+        cr=cr,
+        cr_numeric=numeric,
+        xp=base_xp if payload.xp is None else payload.xp,
+        creature_type=payload.monster_type.lower(),
+        creature_tags=[],
+        size=_SIZE_CODES.get(payload.size.strip().lower(), payload.size.strip().upper()),
+        alignment=[payload.alignment.strip()] if payload.alignment and payload.alignment.strip() else [],
+        ac=payload.ac,
+        hp_avg=payload.hp,
+        environment=environment or ["any"],
+        treasure=[t.strip() for t in payload.treasure if t.strip()],
+        is_legendary=payload.is_legendary,
+        has_lair=False,
+        has_spellcasting=payload.is_spellcaster,
+        can_fly=payload.can_fly,
+        can_swim=False,
+        can_burrow=False,
+        combat_tags={},
+        statblock=statblock,
+    )
+
+
+_MAX_COPY_DEPTH = 5
+
+
+def _monster_to_raw(monster: models.Monster) -> dict:
+    """Восстанавливает запись в формате 5e.tools из строки БД (для родителей вне файла)."""
+    raw = copy.deepcopy(monster.statblock or {})
+    raw.update(copy.deepcopy(monster.combat_tags or {}))
+    raw.setdefault("name", monster.name)
+    raw.setdefault("source", monster.source)
+    raw.setdefault("cr", monster.cr)
+    raw.setdefault("type", {"type": monster.creature_type, "tags": list(monster.creature_tags or [])})
+    raw.setdefault("size", [p for p in (monster.size or "").split("/") if p])
+    raw.setdefault("alignment", list(monster.alignment or []))
+    if monster.ac is not None:
+        raw.setdefault("ac", [monster.ac])
+    if monster.hp_avg is not None:
+        raw.setdefault("hp", {"average": monster.hp_avg})
+    raw.setdefault("environment", list(monster.environment or []))
+    raw.setdefault("treasure", list(monster.treasure or []))
+    return raw
+
+
+def _replace_text(value: Any, pattern, replacement: str, top: bool = False) -> Any:
+    if isinstance(value, str):
+        return pattern.sub(lambda _m: replacement, value)
+    if isinstance(value, list):
+        return [_replace_text(v, pattern, replacement) for v in value]
+    if isinstance(value, dict):
+        return {
+            k: v if top and k in ("name", "source") else _replace_text(v, pattern, replacement)
+            for k, v in value.items()
+        }
+    return value
+
+
+def _as_list(value: Any) -> list:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _find_block(blocks: list, replace: Any) -> Optional[int]:
+    if isinstance(replace, dict):
+        idx = replace.get("index")
+        return idx if isinstance(idx, int) and 0 <= idx < len(blocks) else None
+    if isinstance(replace, str):
+        for i, block in enumerate(blocks):
+            if isinstance(block, dict) and (block.get("name") or "").lower() == replace.lower():
+                return i
+    return None
+
+
+def _apply_mod(result: dict, mods: Any) -> dict:
+    """Базовые операции _mod; неизвестные mode и странные структуры молча пропускаются."""
+    if not isinstance(mods, dict):
+        return result
+    for field, ops in mods.items():
+        for op in _as_list(ops):
+            if isinstance(op, str):
+                continue
+            if not isinstance(op, dict):
+                continue
+            mode = op.get("mode")
+            if field == "*":
+                if mode == "replaceTxt" and isinstance(op.get("replace"), str):
+                    flags = re.IGNORECASE if "i" in (op.get("flags") or "") else 0
+                    try:
+                        pattern = re.compile(op["replace"], flags)
+                    except re.error:
+                        continue
+                    result = _replace_text(result, pattern, str(op.get("with", "")), top=True)
+                continue
+            blocks = result.get(field)
+            if mode in ("replaceArr", "appendArr", "prependArr", "removeArr"):
+                blocks = list(blocks) if isinstance(blocks, list) else []
+                if mode == "replaceArr":
+                    idx = _find_block(blocks, op.get("replace"))
+                    if idx is not None:
+                        blocks[idx:idx + 1] = copy.deepcopy(_as_list(op.get("items")))
+                elif mode == "appendArr":
+                    blocks.extend(copy.deepcopy(_as_list(op.get("items"))))
+                elif mode == "prependArr":
+                    blocks[0:0] = copy.deepcopy(_as_list(op.get("items")))
+                else:
+                    names = {n.lower() for n in _as_list(op.get("names")) if isinstance(n, str)}
+                    blocks = [
+                        b for b in blocks
+                        if not (isinstance(b, dict) and (b.get("name") or "").lower() in names)
+                    ]
+                result[field] = blocks
+    return result
+
+
+def _resolve_copy(raw: dict, by_key: dict, db: Optional[Session], depth: int = 0) -> dict:
+    """Разворачивает `_copy` (наследование статов 5e.tools). ValueError — пропустить запись."""
+    spec = raw.get("_copy")
+    if spec is None:
+        return raw
+    if depth > _MAX_COPY_DEPTH:
+        raise ValueError("_copy: слишком глубокая цепочка наследования (возможен цикл)")
+    if not isinstance(spec, dict) or not isinstance(spec.get("name"), str):
+        raise ValueError("_copy: некорректное описание родителя")
+    name, source = spec["name"], spec.get("source") or raw.get("source") or ""
+    key = (name.lower(), str(source).lower())
+
+    parent = by_key.get(key)
+    if parent is not None:
+        parent = _resolve_copy(parent, by_key, db, depth + 1)
+    elif db is not None:
+        row = (
+            db.query(models.Monster)
+            .filter(
+                func.lower(models.Monster.name) == key[0],
+                func.lower(models.Monster.source) == key[1],
+            )
+            .first()
+        )
+        if row is not None and row.statblock:
+            parent = _monster_to_raw(row)
+    if parent is None:
+        raise ValueError(f"_copy: базовый монстр {name} ({source}) не найден")
+
+    result = copy.deepcopy(parent)
+    result.pop("_copy", None)
+    for field, value in raw.items():
+        if field != "_copy":
+            result[field] = copy.deepcopy(value)
+    return _apply_mod(result, spec.get("_mod"))
+
+
 def import_monsters(db: Session, records: list) -> dict:
     """Upsert по (name, source). Коммит делает вызывающий код."""
     existing = {(m.name, m.source): m for m in db.query(models.Monster).all()}
     imported = updated = skipped = 0
     errors: List[str] = []
     seen = set()
+    by_key = {
+        (r["name"].lower(), r["source"].lower()): r
+        for r in records
+        if isinstance(r, dict) and isinstance(r.get("name"), str) and isinstance(r.get("source"), str)
+    }
 
     for index, raw in enumerate(records, start=1):
         label = f"#{index}"
@@ -348,7 +536,7 @@ def import_monsters(db: Session, records: list) -> dict:
             if not isinstance(raw, dict):
                 raise ValueError("запись не является объектом")
             label = f"#{index} {raw.get('name', '')}".strip()
-            fields = convert_monster(raw)
+            fields = convert_monster(_resolve_copy(raw, by_key, db))
             key = (fields["name"], fields["source"])
             if key in seen:
                 raise ValueError("дубликат (name, source) в файле")
@@ -697,6 +885,8 @@ def _passes_filters(monster: models.Monster, params) -> bool:
         return False
     if params.sources and monster.source not in params.sources:
         return False
+    if getattr(params, "exclude_named_npc", True) and monster.is_named_npc:
+        return False
     if params.alignments and not any(_alignment_matches(monster, a) for a in params.alignments):
         return False
     if params.exclude_alignments and any(
@@ -763,7 +953,8 @@ def dedupe_by_name(monsters: list) -> list:
 def normalize_environment(environment: Optional[str]) -> Optional[str]:
     if not environment:
         return None
-    value = environment.strip().lower()
+    # «Planar,Air» / «planar,  air» -> «planar, air»: так значение хранится в 5e.tools
+    value = ", ".join(part.strip() for part in environment.lower().split(",") if part.strip())
     return data.ENVIRONMENT_ALIASES.get(value, value) or None
 
 
@@ -1120,11 +1311,14 @@ class Generator:
         self.party_level = table_level(table)
         self.environment = normalize_environment(params.environment or table.environment)
         self.budget = party_budget(table.party_size, self.party_level)
+        # Сначала все фильтры (включая sources), и только потом дедупликация
         self.monsters = [
             m
             for m in db.query(models.Monster).order_by(models.Monster.id).all()
             if _passes_filters(m, params)
         ]
+        if getattr(params, "deduplicate", True):
+            self.monsters = deduplicate_monsters(self.monsters)
         self.used_mains: set = set()
         self.used_names: set = set()
         order = list(_ROTATION)
@@ -1323,6 +1517,8 @@ def pool_preview(db: Session, table: models.EncounterTable, params) -> dict:
         m for m in db.query(models.Monster).order_by(models.Monster.id).all()
         if _passes_filters(m, params)
     ]
+    if getattr(params, "deduplicate", True):
+        monsters = deduplicate_monsters(monsters)
     rank = {"native": 0, "any": 1, "adjacent": 2}
     best: dict = {}
     by_difficulty = {}
@@ -1386,17 +1582,69 @@ def pool_preview(db: Session, table: models.EncounterTable, params) -> dict:
 # =========================================================================
 
 
+SOURCE_PRIORITY = {"XMM": 1, "MPMM": 2, "MM": 3, "VGM": 4, "MTF": 5}
+
+
+def deduplicate_monsters(monsters: list) -> list:
+    """По одному монстру на lower(name): источник с наивысшим приоритетом.
+
+    Остальные источники — по алфавиту; порядок входного списка (по имени) сохраняется.
+    Принимает Monster или любые строки с полями name, source.
+    """
+    best: dict = {}
+    for m in monsters:
+        key = (m.name or "").lower()
+        rank = (SOURCE_PRIORITY.get(m.source, 99), m.source or "")
+        if key not in best or rank < best[key][0]:
+            best[key] = (rank, m)
+    kept = {id(v[1]) for v in best.values()}
+    return [m for m in monsters if id(m) in kept]
+
+
+SIZE_ORDER = {"T": 0, "S": 1, "M": 2, "L": 3, "H": 4, "G": 5}
+
+
+def sort_monsters(monsters: list, sort_by: str = "name", sort_dir: str = "asc") -> list:
+    """Сортировка Monster или лёгких строк (name, cr_numeric, creature_type, size).
+
+    desc разворачивает только основной ключ; вторичные остаются по возрастанию.
+    """
+    def name(m):
+        return (m.name or "").lower()
+
+    def size(m):
+        first = (m.size or "").split("/")[0].strip().upper()
+        return SIZE_ORDER.get(first, 99)
+
+    keys = {
+        "name": lambda m: (name(m),),
+        "cr": lambda m: (m.cr_numeric, name(m)),
+        "type": lambda m: ((m.creature_type or "").lower(), m.cr_numeric, name(m)),
+        "size": lambda m: (size(m), name(m)),
+    }
+    key = keys.get(sort_by, keys["name"])
+    secondary = sorted(monsters, key=lambda m: key(m)[1:])
+    return sorted(secondary, key=lambda m: key(m)[0], reverse=sort_dir == "desc")
+
+
 def roll_attitude(preset: str, rng: random.Random):
     value = parse_dice(preset if "d" in preset else f"1d{preset}").roll(rng)
     label = next(label for limit, label in data.ATTITUDE_BANDS if value <= limit)
     return value, label
 
 
-def roll_distance(environment: Optional[str], rng: random.Random) -> Optional[int]:
-    dice = data.ENCOUNTER_DISTANCE_DICE.get(normalize_environment(environment))
-    if not dice:
-        return None
-    return sum(rng.randint(1, dice[1]) for _ in range(dice[0])) * 10
+def distance_formula(environment: Optional[str]) -> str:
+    n, sides = data.ENCOUNTER_DISTANCE_DICE.get(
+        normalize_environment(environment), data.DEFAULT_ENCOUNTER_DISTANCE_DICE
+    )
+    return f"{n}d{sides}×10"
+
+
+def roll_distance(environment: Optional[str], rng: random.Random) -> int:
+    n, sides = data.ENCOUNTER_DISTANCE_DICE.get(
+        normalize_environment(environment), data.DEFAULT_ENCOUNTER_DISTANCE_DICE
+    )
+    return sum(rng.randint(1, sides) for _ in range(n)) * 10
 
 
 def roll_table(table: models.EncounterTable, attitude_preset: str = "1d12", rng=None) -> dict:
@@ -1464,4 +1712,5 @@ def roll_table(table: models.EncounterTable, attitude_preset: str = "1d12", rng=
     result["personality"] = rng.choice(data.MONSTER_PERSONALITIES)
     result["relationship"] = rng.choice(data.MONSTER_RELATIONSHIPS)
     result["distance_ft"] = roll_distance(table.environment, rng)
+    result["distance_formula"] = distance_formula(table.environment)
     return result

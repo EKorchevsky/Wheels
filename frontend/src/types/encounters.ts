@@ -31,6 +31,7 @@ export interface MonsterShort {
   can_fly: boolean;
   can_swim: boolean;
   can_burrow: boolean;
+  is_named_npc?: boolean;
 }
 
 export interface MonsterFull extends MonsterShort {
@@ -85,20 +86,26 @@ export interface ExtendedFilters {
 }
 
 /** Query-параметры GET /monsters/ */
+export type MonsterSortBy = "name" | "cr" | "type" | "size";
+
 export interface MonsterQuery extends ExtendedFilters {
   limit?: number;
   offset?: number;
   search?: string;
   cr_min?: number;
   cr_max?: number;
-  creature_type?: string;
-  environment?: string;
-  source?: string;
+  creature_type?: string[];
+  environment?: string[];
+  source?: string[];
   is_legendary?: boolean;
   has_spellcasting?: boolean;
   can_fly?: boolean;
   alignment?: string;
-  tag?: string;
+  tag?: string[];
+  deduplicate?: boolean;
+  is_named_npc?: boolean;
+  sort_by?: MonsterSortBy;
+  sort_dir?: "asc" | "desc";
 }
 
 export interface ImportResult {
@@ -106,6 +113,7 @@ export interface ImportResult {
   updated: number;
   skipped: number;
   errors: string[];
+  files_processed: number;
 }
 
 export interface EntryMonsterCreate {
@@ -220,6 +228,24 @@ export interface TableOut extends TableSummary {
   warnings: string[];
 }
 
+export interface MonsterCreate {
+  name: string;
+  cr: number;
+  monster_type: string;
+  size?: string;
+  alignment?: string | null;
+  environments?: string[];
+  treasure?: string[];
+  source?: string;
+  ac?: number | null;
+  hp?: number | null;
+  is_legendary?: boolean;
+  is_spellcaster?: boolean;
+  can_fly?: boolean;
+  is_named_npc?: boolean;
+  source_url?: string | null;
+}
+
 export interface GenerationParams extends ExtendedFilters {
   environment?: string | null;
   include_any?: boolean;
@@ -232,6 +258,8 @@ export interface GenerationParams extends ExtendedFilters {
   alignments?: string[] | null;
   exclude_alignments?: string[] | null;
   sources?: string[] | null;
+  deduplicate?: boolean;
+  exclude_named_npc?: boolean;
   damage_tags?: string[] | null;
   misc_tags?: string[] | null;
   allow_legendary?: boolean;
@@ -289,6 +317,7 @@ export interface RollResult {
   personality: string | null;
   relationship: string | null;
   distance_ft: number | null;
+  distance_formula: string | null;
   situation: string | null;
   warnings: string[];
 }
@@ -321,7 +350,8 @@ export interface LootGenerateRequest {
   monsters?: LootMonster[];
   cr?: number | null;
   theme?: string | null;
-  hoard_multiplier?: 1 | 2;
+  coin_multiplier?: 0.25 | 0.5 | 1 | 2;
+  dragon_lair_magic?: boolean;
   include_flavor?: boolean;
   split_valuables?: boolean;
 }
@@ -361,4 +391,5 @@ export interface LootGenerateResponse {
   valuables: LootValuable[];
   magic_items: LootMagicItem[];
   total_gp: number;
+  weight_lb: number;
 }

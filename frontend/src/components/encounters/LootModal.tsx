@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ClipboardCopy, Dices, X } from "lucide-react";
+import { ClipboardCopy, Dices, ExternalLink, X } from "lucide-react";
 import { generateLoot } from "@/lib/encounterApi";
 import { LootGenerateResponse, LootMode, LootMonster } from "@/types/encounters";
 import { BTN, BTN_PRIMARY, Checkbox, ErrorBox, errorMessage } from "./shared";
@@ -12,6 +12,9 @@ const KIND_LABELS: Record<string, string> = {
   bullion: "Слитки",
   goods: "Товары",
 };
+
+type CoinMultiplier = 0.25 | 0.5 | 1 | 2;
+const COIN_MULTIPLIERS: CoinMultiplier[] = [0.25, 0.5, 1, 2];
 
 const fmt = (n: number) => n.toLocaleString("ru-RU");
 
@@ -33,7 +36,7 @@ function lootMarkdown(loot: LootGenerateResponse): string {
   if (loot.magic_items.length > 0) {
     lines.push("", "**Магические предметы:**");
     for (const m of loot.magic_items) {
-      lines.push(`- ${m.name} — ${m.rarity}${m.category ? `, ${m.category}` : ""}${m.base_price ? `, ~${fmt(m.base_price)} зм` : ""}`);
+      lines.push(`- ${m.source_url ? `[${m.name}](${m.source_url})` : m.name} — ${m.rarity}${m.category ? `, ${m.category}` : ""}${m.base_price ? `, ~${fmt(m.base_price)} зм` : ""}`);
       if (m.flavor) {
         lines.push(
           `  - Создатель: ${m.flavor.creator}`,
@@ -45,6 +48,7 @@ function lootMarkdown(loot: LootGenerateResponse): string {
     }
   }
   lines.push("", `**Итого:** ≈ ${fmt(loot.total_gp)} зм (без магических предметов)`);
+  lines.push(`**Вес монет и слитков:** ~${fmt(loot.weight_lb)} фнт.`);
   return lines.join("\n");
 }
 
@@ -58,7 +62,8 @@ export default function LootModal({
   onClose: () => void;
 }) {
   const [mode, setMode] = useState<LootMode>("auto");
-  const [double, setDouble] = useState(false);
+  const [coinMult, setCoinMult] = useState<CoinMultiplier>(1);
+  const [dragonLair, setDragonLair] = useState(false);
   const [split, setSplit] = useState(true);
   const [flavor, setFlavor] = useState(false);
   const [loot, setLoot] = useState<LootGenerateResponse | null>(null);
@@ -74,7 +79,8 @@ export default function LootModal({
       const result = await generateLoot({
         mode,
         monsters,
-        hoard_multiplier: double ? 2 : 1,
+        coin_multiplier: coinMult,
+        dragon_lair_magic: dragonLair,
         include_flavor: flavor,
         split_valuables: split,
       });
@@ -82,7 +88,7 @@ export default function LootModal({
     } catch (err) {
       if (id === seq.current) setError(errorMessage(err));
     }
-  }, [mode, monsters, double, flavor, split]);
+  }, [mode, monsters, coinMult, dragonLair, flavor, split]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -143,8 +149,23 @@ export default function LootModal({
             </button>
           ))}
         </div>
+        <div className="flex items-center gap-2" role="radiogroup" aria-label="Множитель монет">
+          <span className="text-zinc-400">Монеты:</span>
+          {COIN_MULTIPLIERS.map((value) => (
+            <button
+              key={value}
+              type="button"
+              role="radio"
+              aria-checked={coinMult === value}
+              onClick={() => setCoinMult(value)}
+              className={`${coinMult === value ? BTN_PRIMARY : BTN} px-2 py-0.5`}
+            >
+              ×{value}
+            </button>
+          ))}
+        </div>
         <div className="flex flex-wrap gap-x-4 gap-y-1">
-          <Checkbox label="×2 (логово дракона)" checked={double} onChange={setDouble} />
+          <Checkbox label="×2 маг. предметы (логово дракона)" checked={dragonLair} onChange={setDragonLair} />
           <Checkbox label="Разбить на камни/искусство/слитки" checked={split} onChange={setSplit} />
           <Checkbox label="Добавить особенности маг. предметов" checked={flavor} onChange={setFlavor} />
         </div>
@@ -198,7 +219,19 @@ export default function LootModal({
                 <ul className="space-y-2">
                   {loot.magic_items.map((m, i) => (
                     <li key={i} className="text-zinc-200">
-                      <span className="font-medium text-white">{m.name}</span>{" "}
+                      {m.source_url ? (
+                        <a
+                          href={m.source_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-medium text-white hover:underline"
+                        >
+                          {m.name}
+                          <ExternalLink size={12} className="text-zinc-500" />
+                        </a>
+                      ) : (
+                        <span className="font-medium text-white">{m.name}</span>
+                      )}{" "}
                       <span className="text-amber-300">{m.rarity}</span>
                       <span className="text-zinc-500">
                         {m.category && ` · ${m.category}${m.sub_category ? ` (${m.sub_category})` : ""}`}
@@ -220,6 +253,7 @@ export default function LootModal({
             <p className="font-semibold text-white">
               Итого: ≈ {fmt(loot.total_gp)} зм <span className="text-zinc-500 font-normal">(без магических предметов)</span>
             </p>
+            <p className="text-zinc-400">Вес монет и слитков: ~{fmt(loot.weight_lb)} фнт.</p>
           </div>
         )}
       </div>

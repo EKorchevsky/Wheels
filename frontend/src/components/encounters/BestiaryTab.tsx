@@ -2,10 +2,31 @@
 
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import { Upload } from "lucide-react";
-import { importMonsters } from "@/lib/encounterApi";
-import { ExtendedFilters, ImportResult, MonsterQuery } from "@/types/encounters";
+import { Plus, Trash2, Upload } from "lucide-react";
+import { deleteMonster, importMonsters } from "@/lib/encounterApi";
+import { ExtendedFilters, ImportResult, MonsterQuery, MonsterSortBy } from "@/types/encounters";
 import StatblockModal from "./StatblockModal";
+import CreateMonsterModal from "./CreateMonsterModal";
+import MultiSelectDropdown from "./MultiSelectDropdown";
+
+type MultiKey = "creature_type" | "environment" | "source" | "tag";
+
+// Быстрые группы планарных биомов (учитываются только реально существующие опции)
+const BIOME_GROUPS = [
+  {
+    label: "Все Lower-планы",
+    values: ["planar, lower", "planar, abyss", "planar, nine hells", "planar, gehenna", "planar, acheron", "planar, limbo"],
+  },
+  { label: "Все Upper-планы", values: ["planar, upper", "planar, beastlands"] },
+  {
+    label: "Стихии",
+    values: ["planar, elemental", "planar, air", "planar, earth", "planar, fire", "planar, water", "planar, elemental chaos"],
+  },
+  {
+    label: "Переходные/другие планы",
+    values: ["planar, astral", "planar, ethereal", "planar, feywild", "planar, shadowfell", "planar, emerald dream", "planar, twisting nether"],
+  },
+];
 import {
   biomeLabel,
   clearExtended,
@@ -31,65 +52,101 @@ const CR_OPTIONS: [string, number][] = [
   ...Array.from({ length: 30 }, (_, i): [string, number] => [String(i + 1), i + 1]),
 ];
 
-function readText(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result));
-    reader.onerror = () => reject(new Error("Не удалось прочитать файл"));
-    reader.readAsText(file);
-  });
+function formatSize(bytes: number): string {
+  return bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} КБ` : `${(bytes / 1024 / 1024).toFixed(1)} МБ`;
 }
 
 function ImportPanel({ onImported }: { onImported: () => void }) {
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const [dragOver, setDragOver] = useState(false);
   const [report, setReport] = useState<ImportResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { busy, run } = useActionLock();
 
+  function addFiles(list: FileList | null) {
+    if (!list) return;
+    const incoming = Array.from(list).filter((f) => f.name.toLowerCase().endsWith(".json"));
+    setFiles((prev) => {
+      const keys = new Set(prev.map((f) => `${f.name}:${f.size}:${f.lastModified}`));
+      return [...prev, ...incoming.filter((f) => !keys.has(`${f.name}:${f.size}:${f.lastModified}`))];
+    });
+    setReport(null);
+    setError(null);
+  }
+
   function handleImport() {
-    if (!file) return;
+    if (files.length === 0) return;
     setError(null);
     setReport(null);
     run(async () => {
-      let payload: unknown;
-      try {
-        // BOM ломает JSON.parse
-        payload = JSON.parse((await readText(file)).replace(/^﻿/, ""));
-      } catch (err) {
-        throw new Error(`Файл не является корректным JSON: ${(err as Error).message}`);
-      }
-      setReport(await importMonsters(payload));
+      setReport(await importMonsters(files));
+      setFiles([]);
       onImported();
     }, setError);
   }
 
   return (
-    <div className={`${CARD} space-y-3`}>
+    <div
+      className={`${CARD} space-y-3 ${dragOver ? "border-amber-500" : ""}`}
+      onDragOver={(e) => {
+        e.preventDefault();
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(e) => {
+        e.preventDefault();
+        setDragOver(false);
+        if (!busy) addFiles(e.dataTransfer.files);
+      }}
+    >
       <h2 className="text-sm font-semibold flex items-center gap-2">
         <Upload className="w-4 h-4 text-zinc-400" />
-        Импорт бестиария (JSON 5e.tools)
+        Импорт бестиария (JSON 5e.tools, можно несколько файлов или перетащить сюда)
       </h2>
       <div className="flex flex-wrap items-center gap-3">
         <input
           type="file"
           accept=".json,application/json"
+          multiple
           disabled={busy}
-          onChange={(e) => {
-            setFile(e.target.files?.[0] ?? null);
-            setReport(null);
-            setError(null);
-          }}
+          value=""
+          onChange={(e) => addFiles(e.target.files)}
           className="text-xs text-zinc-400 file:mr-3 file:rounded-lg file:border-0 file:bg-zinc-800 file:text-zinc-200 file:px-3 file:py-1.5 file:cursor-pointer"
         />
-        <button type="button" onClick={handleImport} disabled={!file || busy} className={BTN_PRIMARY}>
-          {busy ? "Импорт..." : "Импортировать"}
+        <button type="button" onClick={handleImport} disabled={files.length === 0 || busy} className={BTN_PRIMARY}>
+          {busy ? "Импорт..." : `Импортировать${files.length > 0 ? ` (${files.length})` : ""}`}
         </button>
+        {files.length > 0 && (
+          <button type="button" onClick={() => setFiles([])} disabled={busy} className={BTN}>
+            Очистить
+          </button>
+        )}
       </div>
+      {files.length > 0 && (
+        <ul className="text-xs text-zinc-300 space-y-1">
+          {files.map((file, i) => (
+            <li key={`${file.name}-${i}`} className="flex items-center gap-2">
+              <span className="truncate">{file.name}</span>
+              <span className="text-zinc-500 shrink-0">{formatSize(file.size)}</span>
+              <button
+                type="button"
+                onClick={() => setFiles((prev) => prev.filter((_, j) => j !== i))}
+                disabled={busy}
+                className="text-zinc-500 hover:text-red-400 cursor-pointer"
+                aria-label={`Убрать ${file.name}`}
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
       {error && <ErrorBox message={error} />}
       {report && (
         <div className="text-xs space-y-2">
           <p className="text-zinc-300">
-            Добавлено: <strong className="text-emerald-400">{report.imported}</strong> · обновлено:{" "}
+            Файлов обработано: <strong>{report.files_processed}</strong> · добавлено:{" "}
+            <strong className="text-emerald-400">{report.imported}</strong> · обновлено:{" "}
             <strong className="text-blue-400">{report.updated}</strong> · пропущено:{" "}
             <strong className="text-amber-400">{report.skipped}</strong>
           </p>
@@ -116,6 +173,9 @@ export default function BestiaryTab({
   const [query, setQuery] = useState<MonsterQuery>({});
   const [openId, setOpenId] = useState<number | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const remove = useActionLock();
   const filters = useMonsterFilters(version);
   const { items, total, loading, error, hasMore, loadingMore, loadMore } = useMonsterSearch(
     query,
@@ -129,21 +189,46 @@ export default function BestiaryTab({
   }
   const advancedCount = countSelected(query as ExtendedFilters, [...EXT_LIST_KEYS, ...EXT_BOOL_KEYS]);
 
-  const selects: [keyof MonsterQuery, string, string[], (v: string) => string][] = [
+  function handleDelete(id: number, name: string) {
+    if (!window.confirm(`Удалить монстра «${name}»?`)) return;
+    setDeleteError(null);
+    remove.run(async () => {
+      await deleteMonster(id);
+      onImported();
+    }, setDeleteError);
+  }
+
+  const selects: [MultiKey, string, string[], (v: string) => string][] = [
     ["creature_type", "Любой тип", filters?.creature_types ?? [], (v) => v],
     ["environment", "Любой биом", filters?.environments ?? [], biomeLabel],
     ["source", "Любой источник", filters?.sources ?? [], (v) => v],
     ["tag", "Любой тег", filters?.tags ?? [], (v) => v],
   ];
-  const flags: ["is_legendary" | "has_spellcasting" | "can_fly", string][] = [
+  const flags: ["is_legendary" | "has_spellcasting" | "can_fly" | "is_named_npc", string][] = [
     ["is_legendary", "Легендарные"],
     ["has_spellcasting", "Заклинатели"],
     ["can_fly", "Летающие"],
+    ["is_named_npc", "Именные НИПы"],
   ];
+  const sortBy: MonsterSortBy = query.sort_by ?? "name";
+  const sortDir = query.sort_dir ?? "asc";
+  const sorts: [MonsterSortBy, string][] = [
+    ["name", "Название"], ["cr", "Опасность"], ["type", "Тип"], ["size", "Размер"],
+  ];
+  // Смена ключа меняет запрос, поэтому выдача начинается с первой страницы
+  function changeSort(field: MonsterSortBy) {
+    if (field === sortBy) patch({ sort_dir: sortDir === "asc" ? "desc" : "asc" });
+    else patch({ sort_by: field, sort_dir: "asc" });
+  }
 
   return (
     <div className="space-y-4">
       <ImportPanel onImported={onImported} />
+      <div className="flex justify-end">
+        <button type="button" onClick={() => setCreateOpen(true)} className={BTN_PRIMARY}>
+          <Plus className="w-4 h-4" /> Добавить монстра
+        </button>
+      </div>
 
       <div className={`${CARD} space-y-3`}>
         <input
@@ -173,23 +258,23 @@ export default function BestiaryTab({
             </select>
           ))}
           {selects.map(([key, placeholder, options, label]) => (
-            <select
+            <MultiSelectDropdown
               key={key}
-              value={String(query[key] ?? "")}
-              onChange={(e) => patch({ [key]: e.target.value || undefined })}
-              className={INPUT}
-              aria-label={placeholder}
-            >
-              <option value="">{placeholder}</option>
-              {options.map((option) => (
-                <option key={option} value={option}>
-                  {label(option)}
-                </option>
-              ))}
-            </select>
+              placeholder={placeholder}
+              options={options}
+              selected={query[key] ?? []}
+              getLabel={label}
+              groups={key === "environment" ? BIOME_GROUPS : undefined}
+              onChange={(next) => patch({ [key]: next.length ? next : undefined })}
+            />
           ))}
         </div>
         <div className="flex flex-wrap items-center gap-4">
+          <Checkbox
+            label="Скрыть дубли (приоритет XMM)"
+            checked={query.deduplicate !== false}
+            onChange={(value) => patch({ deduplicate: value })}
+          />
           {flags.map(([key, label]) => (
             <Checkbox
               key={key}
@@ -234,33 +319,83 @@ export default function BestiaryTab({
       </div>
 
       {error && <ErrorBox message={error} />}
-      <p className="text-xs text-zinc-500">
-        {loading ? "Загрузка..." : `Показано ${items.length} из ${total}`}
-      </p>
+      {deleteError && <ErrorBox message={deleteError} />}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-zinc-500">
+          {loading ? "Загрузка..." : `Показано ${items.length} из ${total}`}
+        </p>
+        <div className="flex items-center gap-1.5" role="group" aria-label="Сортировка">
+          <span className="text-[11px] text-zinc-500">Сортировка:</span>
+          {sorts.map(([field, label]) => {
+            const active = field === sortBy;
+            return (
+              <button
+                key={field}
+                type="button"
+                onClick={() => changeSort(field)}
+                aria-pressed={active}
+                className={`px-2 py-1 rounded-lg border text-[11px] cursor-pointer transition ${
+                  active
+                    ? "border-amber-500 bg-amber-500/20 text-amber-300"
+                    : "border-zinc-700 text-zinc-400 hover:border-zinc-500"
+                }`}
+              >
+                {label}
+                {active && (sortDir === "asc" ? " ↑" : " ↓")}
+              </button>
+            );
+          })}
+        </div>
+      </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-        {items.map((monster) => (
-          <button
-            type="button"
-            key={monster.id}
-            onClick={() => setOpenId(monster.id)}
-            className="text-left p-3 rounded-xl border border-zinc-800 bg-zinc-900/60 hover:border-zinc-600 transition cursor-pointer space-y-1"
-          >
-            <div className="flex justify-between gap-2">
-              <span className="font-semibold text-sm text-white">{monster.name}</span>
-              <span className="text-xs font-mono text-amber-400 shrink-0">CR {monster.cr}</span>
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
+        {items.map((monster) => {
+          const homebrew = monster.source === "Homebrew";
+          const tags = [
+            monster.is_legendary && "лег.",
+            monster.has_spellcasting && "закл.",
+            monster.can_fly && "полёт",
+            monster.is_named_npc && "именной",
+          ].filter(Boolean);
+          const info = [
+            monster.size,
+            monster.creature_type,
+            `КД ${monster.ac ?? "—"}`,
+            `хп ${monster.hp_avg ?? "—"}`,
+            monster.source,
+            ...tags,
+          ].join(" · ");
+          return (
+            <div key={monster.id} className="relative">
+              <button
+                type="button"
+                onClick={() => setOpenId(monster.id)}
+                title={`${monster.name} — ${info}`}
+                className="w-full min-w-0 text-left px-3 py-2 rounded-lg border border-zinc-800 bg-zinc-900/60 hover:border-zinc-600 transition cursor-pointer"
+              >
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="font-semibold text-sm text-white truncate">{monster.name}</span>
+                  <span className={`text-xs font-mono text-amber-400 shrink-0 ${homebrew ? "mr-5" : ""}`}>
+                    CR {monster.cr}
+                  </span>
+                </div>
+                <div className="text-xs text-zinc-400 truncate">{info}</div>
+              </button>
+              {homebrew && (
+                <button
+                  type="button"
+                  onClick={() => handleDelete(monster.id, monster.name)}
+                  disabled={remove.busy}
+                  className="absolute top-1.5 right-2 p-0.5 rounded text-zinc-500 hover:text-red-400 cursor-pointer"
+                  aria-label={`Удалить ${monster.name}`}
+                  title="Удалить"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
-            <div className="text-xs text-zinc-400">
-              {monster.size} · {monster.creature_type} · {monster.xp} XP
-            </div>
-            <div className="text-[11px] text-zinc-500">
-              КД {monster.ac ?? "—"} · хиты {monster.hp_avg ?? "—"} · {monster.source}
-              {monster.is_legendary && " · легендарный"}
-              {monster.can_fly && " · полёт"}
-              {monster.has_spellcasting && " · заклинания"}
-            </div>
-          </button>
-        ))}
+          );
+        })}
       </div>
 
       {!loading && !error && items.length === 0 && (
@@ -274,6 +409,13 @@ export default function BestiaryTab({
         </button>
       )}
 
+      {createOpen && (
+        <CreateMonsterModal
+          filters={filters}
+          onClose={() => setCreateOpen(false)}
+          onCreated={onImported}
+        />
+      )}
       {openId !== null && (
         <StatblockModal key={openId} monsterId={openId} onClose={() => setOpenId(null)} />
       )}

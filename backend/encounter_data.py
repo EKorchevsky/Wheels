@@ -90,20 +90,20 @@ MONSTER_RELATIONSHIPS = [  # 1d6
 ]
 
 # Биом -> (число костей, граней): результат умножается на 10 футов
+# (кубики, грани) × 10 фт.; для остальных биомов — DEFAULT
 ENCOUNTER_DISTANCE_DICE = {
-    "arctic": (6, 6),
-    "desert": (6, 6),
-    "grassland": (6, 6),
-    "water": (6, 6),
-    "underwater": (6, 6),
-    "coastal": (2, 10),
-    "hill": (2, 10),
+    "underdark": (1, 6),
+    "urban": (1, 6),
     "forest": (2, 8),
     "swamp": (2, 8),
-    "mountain": (4, 10),
-    "underdark": (2, 6),
-    "urban": (2, 6),
+    "coastal": (2, 8),
+    "hill": (2, 10),
+    "mountain": (2, 10),
+    "grassland": (6, 6),
+    "desert": (6, 6),
+    "arctic": (6, 6),
 }
+DEFAULT_ENCOUNTER_DISTANCE_DICE = (2, 8)
 
 ENVIRONMENT_ALIASES = {"hills": "hill"}
 
@@ -149,5 +149,5 @@ STATBLOCK_KEYS = (
     "hp", "speed", "initiative", "str", "dex", "con", "int", "wis", "cha", "save",
     "skill", "senses", "passive", "resist", "immune", "conditionImmune", "languages",
     "trait", "action", "bonus", "reaction", "legendary", "spellcasting",
-    "legendaryActionsLair",
+    "legendaryActionsLair", "isNpc", "isNamedCreature",
 )

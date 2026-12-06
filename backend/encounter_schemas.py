@@ -55,6 +55,7 @@ class MonsterShort(BaseModel):
     can_fly: bool
     can_swim: bool
     can_burrow: bool
+    is_named_npc: bool = False
 
 
 class MonsterFull(MonsterShort):
@@ -88,11 +89,41 @@ class MonsterFilters(BaseModel):
     treasure: List[str] = Field(default_factory=list)
 
 
+class MonsterCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=120)
+    cr: float
+    monster_type: str = Field(min_length=1, max_length=40)
+    size: str = "Medium"
+    alignment: Optional[str] = None
+    environments: List[str] = Field(default_factory=lambda: ["any"])
+    treasure: List[str] = Field(default_factory=list)
+    source: str = Field(default="Homebrew", min_length=1, max_length=40)
+    xp: Optional[int] = Field(default=None, ge=0)
+    ac: Optional[int] = Field(default=None, ge=0, le=100)
+    hp: Optional[int] = Field(default=None, ge=0, le=100000)
+    is_legendary: bool = False
+    is_spellcaster: bool = False
+    can_fly: bool = False
+    is_named_npc: bool = False
+    source_url: Optional[str] = None
+
+    @field_validator("name", "monster_type", "source")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("не может быть пустым")
+        return value
+
+
 class ImportResult(BaseModel):
     imported: int
     updated: int
     skipped: int
     errors: List[str]
+    files_processed: int = 1
 
 
 # -------------------------------------------------------------------------
@@ -272,6 +303,8 @@ class GenerationParams(BaseModel):
     alignments: Optional[List[str]] = None
     exclude_alignments: Optional[List[str]] = None
     sources: Optional[List[str]] = None
+    exclude_named_npc: bool = True  # исключать именных НИПов (isNpc / isNamedCreature)
+    deduplicate: bool = True  # скрывать дубли по имени (приоритет XMM > MPMM > MM > VGM > MTF)
     damage_tags: Optional[List[str]] = None
     misc_tags: Optional[List[str]] = None
     # Расширенные фильтры: внутри группы — ИЛИ, между группами — И
@@ -351,6 +384,7 @@ class RollResult(BaseModel):
     personality: Optional[str] = None
     relationship: Optional[str] = None
     distance_ft: Optional[int] = None
+    distance_formula: Optional[str] = None
     situation: Optional[str] = None
     warnings: List[str] = Field(default_factory=list)
 
@@ -384,9 +418,17 @@ class LootRequest(BaseModel):
     monsters: List[LootMonster] = Field(default_factory=list, max_length=50)
     cr: Optional[float] = Field(None, ge=0, le=30)
     theme: Optional[str] = None
-    hoard_multiplier: Literal[1, 2] = 1
+    coin_multiplier: float = 1.0  # 0.25 / 0.5 / 1 / 2 — масштаб монет и пула ценностей
+    dragon_lair_magic: bool = False  # ×2 маг. предметы (только hoard)
     include_flavor: bool = False
     split_valuables: bool = True
+
+    @field_validator("coin_multiplier")
+    @classmethod
+    def _coin_multiplier_allowed(cls, v: float) -> float:
+        if v not in (0.25, 0.5, 1.0, 2.0):
+            raise ValueError("coin_multiplier должен быть 0.25, 0.5, 1 или 2")
+        return float(v)
 
     @model_validator(mode="after")
     def _need_source(self):
@@ -435,3 +477,4 @@ class LootResponse(BaseModel):
     valuables: List[LootValuable]
     magic_items: List[LootMagicItem]
     total_gp: int
+    weight_lb: float = 0.0

@@ -50,6 +50,8 @@ export const DEFAULT_PARAMS: GenerationParams = {
   environment: null,
   include_any: true,
   include_adjacent: true,
+  deduplicate: true,
+  exclude_named_npc: true,
   hexcrawl_danger: "normal",
   tier: null,
   allow_legendary: true,
@@ -165,6 +167,8 @@ export default function AutofillPanel({
     <ExtChips key={field} field={field} values={params} filters={filters} onChange={patch} />
   );
   const flags: [keyof GenerationParams, string][] = [
+    ["deduplicate", "Скрыть дубли (приоритет XMM)"],
+    ["exclude_named_npc", "Исключить именных НИПов"],
     ["include_any", "Включать биом any"],
     ["include_adjacent", "Смежные биомы"],
     ["allow_legendary", "Легендарные (только High)"],

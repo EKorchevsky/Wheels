@@ -143,7 +143,7 @@ export function useMonsterFilters(version: number): MonsterFilters | null {
   return filters;
 }
 
-const PAGE_SIZE = 30;
+const PAGE_SIZE = 48;
 
 interface SearchResult {
   key: string;

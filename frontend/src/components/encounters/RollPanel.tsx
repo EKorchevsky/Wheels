@@ -51,7 +51,7 @@ function sceneMarkdown(table: TableOut, result: RollResult, slot: string): strin
     ["Отношение", result.attitude && `${result.attitude} (${result.attitude_roll})`],
     ["Личность", result.personality],
     ["Взаимоотношения", result.relationship],
-    ["Дистанция обнаружения", result.distance_ft === null ? null : `${result.distance_ft} фт.`],
+    ["Дистанция обнаружения", result.distance_ft === null ? null : `${result.distance_ft} фт.${result.distance_formula ? ` (${result.distance_formula})` : ""}`],
     ["Ситуация", result.situation],
   ];
   for (const [label, value] of details) {
@@ -116,7 +116,7 @@ export default function RollPanel({
         ["Отношение", result.attitude && `${result.attitude} (${result.attitude_roll})`],
         ["Личность", result.personality],
         ["Взаимоотношения", result.relationship],
-        ["Дистанция обнаружения", result.distance_ft !== null && `${result.distance_ft} фт.`],
+        ["Дистанция обнаружения", result.distance_ft !== null && `${result.distance_ft} фт.${result.distance_formula ? ` (${result.distance_formula})` : ""}`],
         ["Ситуация", result.situation],
       ]
     : [];
