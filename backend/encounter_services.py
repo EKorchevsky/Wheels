@@ -452,12 +452,32 @@ def evaluate(items: list, party_size: int, party_level: int) -> dict:
 # =========================================================================
 
 
+# Диапазоны уровней тиров D&D 5e
+TIER_LEVEL_RANGES = {1: (1, 4), 2: (5, 10), 3: (11, 16), 4: (17, 20)}
+
+
+def tier_level(tier: int, difficulty: Optional[str], rng: random.Random) -> int:
+    """Целевой уровень слота внутри тира.
+
+    Low — нижняя половина диапазона, Moderate — весь диапазон,
+    High — верхняя половина: так в таблице есть и слабые, и опасные столкновения.
+    """
+    low, high = TIER_LEVEL_RANGES[tier]
+    levels = list(range(low, high + 1))
+    if difficulty == "low":
+        levels = levels[: (len(levels) + 1) // 2]
+    elif difficulty == "high":
+        levels = levels[len(levels) // 2:]
+    return rng.choice(levels)
+
+
 @dataclass
 class Slot:
     roll_min: int
     roll_max: int
     difficulty: Optional[str]  # None — пустой слот
     rare: bool = False  # в редких слотах допускаются смежные биомы
+    level: Optional[int] = None  # целевой уровень (режим тира); None — уровень партии
 
 
 @dataclass
@@ -1116,7 +1136,8 @@ class Generator:
         self.used_names.add(name_key(monster))
 
     def _candidates(self, slot: Slot) -> list:
-        cap = self.party_level + (2 if slot.difficulty == "high" else 0)
+        # Генерация идёт по уровню слота (тир), а оценка строки — по реальной партии
+        cap = (slot.level or self.party_level) + (2 if slot.difficulty == "high" else 0)
         legendary_ok = slot.difficulty == "high" and self.params.allow_legendary
         pool = _environment_pool(self.monsters, self.environment, self.params, slot.rare)
         pool = dedupe_by_name(
@@ -1133,13 +1154,13 @@ class Generator:
         }
         return pool
 
-    def _archetype_order(self, difficulty: str) -> List[str]:
+    def _archetype_order(self, difficulty: str, level: int) -> List[str]:
         allowed = {
             "high": list(_ROTATION),
             "moderate": [a for a in _ROTATION if a not in ("solo", "mixed")],
             "low": [a for a in _ROTATION if a not in ("solo", "mixed")],
         }[difficulty]
-        if self.party_level > data.BEAST_MASTER_MAX_PARTY_LEVEL:
+        if level > data.BEAST_MASTER_MAX_PARTY_LEVEL:
             allowed = [a for a in allowed if a != "beast_master"]
         order = [name for name in self.rotation if name in allowed]
         shift = self.turn % len(order)
@@ -1154,6 +1175,8 @@ class Generator:
     def build(self, slot: Slot, anchored: bool):
         """Возвращает (архетип, состав, предупреждения) или (None, [], предупреждения)."""
         pool = self._candidates(slot)
+        level = slot.level or self.party_level
+        budget = party_budget(self.party_size, level)
         anchors = {t.lower() for t in self.params.anchor_types or []}
         fresh = [
             m for m in pool
@@ -1171,10 +1194,10 @@ class Generator:
         for mains, note in attempts:
             for floor_share in (0.75, 0.5):
                 builder = _Builder(
-                    pool, self.budget, slot.difficulty, self.party_size, self.party_level,
+                    pool, budget, slot.difficulty, self.party_size, level,
                     self.params, self.rng, floor_share, self.native_ids,
                 )
-                for archetype in self._archetype_order(slot.difficulty):
+                for archetype in self._archetype_order(slot.difficulty, level):
                     method = builder.solo if archetype == "single_foe" else getattr(builder, archetype)
                     picks = method(mains) if mains else None
                     if not picks:
@@ -1235,6 +1258,8 @@ def autofill_table(db: Session, table: models.EncounterTable, params, rng=None) 
             situations=[],
         )
         if slot.difficulty:
+            if params.tier:
+                slot.level = tier_level(params.tier, slot.difficulty, generator.rng)
             archetype, picks, notes = generator.build(slot, i in anchored)
             warnings.extend(notes)
             if picks:
@@ -1265,6 +1290,8 @@ def reroll_entry(db: Session, entry: models.EncounterEntry, params, rng=None) ->
 
     previous = entry.monsters[0].monster_id if entry.monsters else None
     slot = Slot(entry.roll_min, entry.roll_max, difficulty, rare)
+    if params.tier:
+        slot.level = tier_level(params.tier, difficulty, generator.rng)
     archetype, picks, warnings = generator.build(slot, anchored)
     if not picks:
         raise ValueError(warnings[0])
@@ -1280,7 +1307,13 @@ def reroll_entry(db: Session, entry: models.EncounterEntry, params, rng=None) ->
 def pool_preview(db: Session, table: models.EncounterTable, params) -> dict:
     """Сколько уникальных (по имени) монстров проходит фильтры, уровень и правила биомов."""
     environment = normalize_environment(params.environment or table.environment)
-    budget = party_budget(table.party_size, table.party_level)
+    if params.tier:
+        # Весь диапазон тира: нижняя граница XP — по min_lvl, верхняя и CR — по max_lvl
+        low_level, high_level = TIER_LEVEL_RANGES[params.tier]
+    else:
+        low_level = high_level = table.party_level
+    budget = party_budget(table.party_size, high_level)
+    low_budget = party_budget(table.party_size, low_level)
     monsters = [
         m for m in db.query(models.Monster).order_by(models.Monster.id).all()
         if _passes_filters(m, params)
@@ -1289,7 +1322,8 @@ def pool_preview(db: Session, table: models.EncounterTable, params) -> dict:
     best: dict = {}
     by_difficulty = {}
     for difficulty in data.DIFFICULTIES:
-        cap = table.party_level + (2 if difficulty == "high" else 0)
+        cap = high_level + (2 if difficulty == "high" else 0)
+        min_xp = 0 if params.allow_horde or not params.tier else low_budget[difficulty] * data.MIN_XP_SHARE_PER_MONSTER
         legendary_ok = difficulty == "high" and params.allow_legendary
         adjacent_ok = params.include_adjacent and (
             difficulty == "high"
@@ -1299,6 +1333,7 @@ def pool_preview(db: Session, table: models.EncounterTable, params) -> dict:
         for m in monsters:
             if not (
                 0 < m.xp <= budget[difficulty]
+                and m.xp >= min_xp
                 and m.cr_numeric <= cap
                 and (m.cr_numeric > 0 or is_swarm(m))
                 and (legendary_ok or not m.is_legendary)

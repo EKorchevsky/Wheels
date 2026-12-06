@@ -8,6 +8,7 @@ import {
   GenerationParams,
   MonsterFilters,
   PoolPreviewResponse,
+  Tier,
   TableType,
 } from "@/types/encounters";
 import {
@@ -50,12 +51,21 @@ export const DEFAULT_PARAMS: GenerationParams = {
   include_any: true,
   include_adjacent: true,
   hexcrawl_danger: "normal",
+  tier: null,
   allow_legendary: true,
   allow_fly: true,
   allow_spellcasters: true,
   allow_horde: false,
   use_dice_counts: true,
 };
+
+const TIER_OPTIONS: [string, string][] = [
+  ["", "По уровню партии"],
+  ["1", "1 тир (1–4 ур.)"],
+  ["2", "2 тир (5–10 ур.)"],
+  ["3", "3 тир (11–16 ур.)"],
+  ["4", "4 тир (17–20 ур.)"],
+];
 
 const MISC_FALLBACK: [string, string][] = [
   ["MA", "Ближние атаки"], ["RA", "Дальние атаки"], ["RCH", "Досягаемость"], ["THW", "Метательное"],
@@ -169,7 +179,7 @@ export default function AutofillPanel({
     difficulty: tableType === "single" ? (params.difficulty ?? "moderate") : null,
   };
   const basicCount =
-    countSelected(params, ["anchor_types", "creature_types", "sizes", "sources", "alignments", "exclude_alignments"]) +
+    countSelected(params, ["tier", "anchor_types", "creature_types", "sizes", "sources", "alignments", "exclude_alignments"]) +
     (params.environment ? 1 : 0) +
     (params.hexcrawl_danger !== DEFAULT_PARAMS.hexcrawl_danger ? 1 : 0) +
     flags.filter(([key]) => Boolean(params[key]) !== Boolean(DEFAULT_PARAMS[key])).length;
@@ -205,6 +215,18 @@ export default function AutofillPanel({
                   </option>
                   {biomeOptions(filters).map((b) => (
                     <option key={b} value={b}>{biomeLabel(b)}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span>Режим уровня</span>
+                <select
+                  value={params.tier ?? ""}
+                  onChange={(e) => patch({ tier: e.target.value ? (Number(e.target.value) as Tier) : null })}
+                  className={INPUT}
+                >
+                  {TIER_OPTIONS.map(([value, label]) => (
+                    <option key={value} value={value}>{label}</option>
                   ))}
                 </select>
               </label>

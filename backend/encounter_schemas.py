@@ -262,6 +262,8 @@ class GenerationParams(BaseModel):
     include_adjacent: bool = True
     hexcrawl_danger: Literal["normal", "dangerous"] = "normal"
     difficulty: Optional[Difficulty] = None  # для single и reroll
+    # Тир D&D 5e: 1 [1–4], 2 [5–10], 3 [11–16], 4 [17–20]; None — по уровню партии
+    tier: Optional[int] = Field(default=None, ge=1, le=4)
     creature_types: Optional[List[str]] = None
     anchor_types: Optional[List[str]] = None
     alignments: Optional[List[str]] = None

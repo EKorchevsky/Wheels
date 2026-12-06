@@ -5,6 +5,7 @@ export type DiceFormula = "2d6" | "1d100" | "1d20" | "single";
 export type Difficulty = "low" | "moderate" | "high";
 export type AttitudePreset = "1d12" | "1d6" | "1d6+3" | "1d6+6";
 export type HexcrawlDanger = "normal" | "dangerous";
+export type Tier = 1 | 2 | 3 | 4;
 
 export interface MonsterShort {
   id: number;
@@ -222,6 +223,7 @@ export interface GenerationParams extends ExtendedFilters {
   include_adjacent?: boolean;
   hexcrawl_danger?: HexcrawlDanger;
   difficulty?: Difficulty | null;
+  tier?: Tier | null;
   creature_types?: string[] | null;
   anchor_types?: string[] | null;
   alignments?: string[] | null;
