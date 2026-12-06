@@ -1,0 +1,261 @@
+// Типы строго по backend/encounter_schemas.py
+
+export type TableType = "hexcrawl_2d6" | "region_d100" | "region_d20" | "single";
+export type DiceFormula = "2d6" | "1d100" | "1d20" | "single";
+export type Difficulty = "low" | "moderate" | "high";
+export type AttitudePreset = "1d12" | "1d6" | "1d6+3" | "1d6+6";
+export type HexcrawlDanger = "normal" | "dangerous";
+
+export interface MonsterShort {
+  id: number;
+  name: string;
+  source: string;
+  page: number | null;
+  cr: string;
+  cr_numeric: number;
+  xp: number;
+  xp_lair: number | null;
+  creature_type: string;
+  creature_tags: string[];
+  size: string;
+  alignment: string[];
+  ac: number | null;
+  hp_avg: number | null;
+  environment: string[];
+  treasure: string[];
+  group_name: string | null;
+  is_legendary: boolean;
+  has_lair: boolean;
+  has_spellcasting: boolean;
+  can_fly: boolean;
+  can_swim: boolean;
+  can_burrow: boolean;
+}
+
+export interface MonsterFull extends MonsterShort {
+  combat_tags: Record<string, unknown>;
+  statblock: Record<string, unknown>;
+}
+
+export interface MonsterPage {
+  items: MonsterShort[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface MonsterFilters {
+  sources: string[];
+  creature_types: string[];
+  environments: string[];
+  tags: string[];
+}
+
+/** Query-параметры GET /monsters/ */
+export interface MonsterQuery {
+  limit?: number;
+  offset?: number;
+  search?: string;
+  cr_min?: number;
+  cr_max?: number;
+  creature_type?: string;
+  environment?: string;
+  source?: string;
+  is_legendary?: boolean;
+  has_spellcasting?: boolean;
+  can_fly?: boolean;
+  alignment?: string;
+  tag?: string;
+}
+
+export interface ImportResult {
+  imported: number;
+  updated: number;
+  skipped: number;
+  errors: string[];
+}
+
+export interface EntryMonsterCreate {
+  monster_id: number;
+  count_formula?: string;
+  in_lair?: boolean;
+}
+
+export interface EntryMonsterUpdate {
+  monster_id?: number;
+  count_formula?: string;
+  in_lair?: boolean;
+}
+
+export interface EntryUpdate {
+  roll_min?: number;
+  roll_max?: number;
+  title?: string | null;
+  is_empty?: boolean;
+  is_locked?: boolean;
+  target_difficulty?: Difficulty | null;
+  condition_tag?: string | null;
+  situations?: string[];
+  notes?: string | null;
+}
+
+export interface EntryCreate extends EntryUpdate {
+  roll_min: number;
+  roll_max: number;
+  monsters?: EntryMonsterCreate[];
+}
+
+export interface TableCreate {
+  name: string;
+  table_type: TableType;
+  dice_formula?: DiceFormula | null;
+  environment?: string | null;
+  party_size?: number;
+  party_level?: number;
+  notes?: string | null;
+}
+
+export interface TableUpdate {
+  name?: string;
+  table_type?: TableType;
+  environment?: string | null;
+  party_size?: number;
+  party_level?: number;
+  notes?: string | null;
+}
+
+export interface XPRange {
+  min: number;
+  avg: number;
+  max: number;
+}
+
+/** Значения: none, low, moderate, high, beyond_high */
+export interface DifficultyRange {
+  min: string;
+  avg: string;
+  max: string;
+}
+
+export type Budget = Record<Difficulty, number>;
+
+export interface EntryMonsterOut {
+  id: number;
+  monster_id: number;
+  count_formula: string;
+  in_lair: boolean;
+  monster: MonsterShort;
+}
+
+export interface EntryOut {
+  id: number;
+  table_id: number;
+  roll_min: number;
+  roll_max: number;
+  title: string | null;
+  is_empty: boolean;
+  is_locked: boolean;
+  target_difficulty: Difficulty | null;
+  condition_tag: string | null;
+  situations: string[];
+  notes: string | null;
+  monsters: EntryMonsterOut[];
+  xp: XPRange;
+  difficulty: DifficultyRange;
+  warnings: string[];
+}
+
+export interface TableSummary {
+  id: number;
+  name: string;
+  table_type: TableType;
+  dice_formula: DiceFormula;
+  environment: string | null;
+  party_size: number;
+  party_level: number;
+  notes: string | null;
+  created_at: string;
+  entry_count: number;
+}
+
+export interface TableOut extends TableSummary {
+  budget: Budget;
+  entries: EntryOut[];
+  warnings: string[];
+}
+
+export interface GenerationParams {
+  environment?: string | null;
+  include_any?: boolean;
+  include_adjacent?: boolean;
+  hexcrawl_danger?: HexcrawlDanger;
+  difficulty?: Difficulty | null;
+  creature_types?: string[] | null;
+  anchor_types?: string[] | null;
+  alignments?: string[] | null;
+  exclude_alignments?: string[] | null;
+  sources?: string[] | null;
+  damage_tags?: string[] | null;
+  misc_tags?: string[] | null;
+  allow_legendary?: boolean;
+  allow_fly?: boolean;
+  allow_spellcasters?: boolean;
+  allow_horde?: boolean;
+  use_dice_counts?: boolean;
+}
+
+export interface AutofillResult {
+  table: TableOut;
+  warnings: string[];
+}
+
+export interface RerollResult {
+  entry: EntryOut;
+  warnings: string[];
+}
+
+export interface RollParams {
+  attitude_preset?: AttitudePreset;
+}
+
+export interface RolledMonster {
+  monster_id: number;
+  name: string;
+  count_formula: string;
+  count: number;
+  in_lair: boolean;
+  xp_each: number;
+  xp_total: number;
+}
+
+export interface RollResult {
+  table_id: number;
+  dice_formula: DiceFormula;
+  roll: number;
+  entry_id: number | null;
+  title: string | null;
+  is_empty: boolean;
+  monsters: RolledMonster[];
+  total_xp: number;
+  difficulty: string | null;
+  attitude_roll: number | null;
+  attitude: string | null;
+  personality: string | null;
+  relationship: string | null;
+  distance_ft: number | null;
+  situation: string | null;
+  warnings: string[];
+}
+
+export interface EvaluateRequest {
+  party_size?: number;
+  party_level?: number;
+  monsters: EntryMonsterCreate[];
+}
+
+export interface EvaluateResult {
+  budget: Budget;
+  xp: XPRange;
+  difficulty: DifficultyRange;
+  warnings: string[];
+}

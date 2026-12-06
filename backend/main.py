@@ -16,6 +16,7 @@ import backend.models as models
 import backend.schemas as schemas
 import backend.services as services
 from backend.database import get_db
+from backend.encounter_router import router as encounter_router
 
 SORTABLE_ITEM_COLUMNS = {
     "id": models.Item.id,
@@ -49,6 +50,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+app.include_router(encounter_router)
 
 
 def validation_details(errors) -> list:

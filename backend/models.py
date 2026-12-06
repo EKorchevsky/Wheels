@@ -1,7 +1,11 @@
-from sqlalchemy import Boolean, Column, Date, Float, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, func
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import relationship
 
 from backend.database import Base
+
+# JSONB в PostgreSQL, обычный JSON в SQLite
+JSONType = JSON().with_variant(postgresql.JSONB(), "postgresql")
 
 
 class Item(Base):
@@ -94,3 +98,99 @@ class ShopLog(Base):
     message = Column(Text, nullable=False)
 
     shop = relationship("Shop", back_populates="logs")
+
+
+class Monster(Base):
+    __tablename__ = "monsters"
+    __table_args__ = (Index("ix_monsters_name_source", "name", "source", unique=True),)
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False)
+    source = Column(String, nullable=False)
+    page = Column(Integer, nullable=True)
+    cr = Column(String, nullable=False)
+    cr_numeric = Column(Float, nullable=False, index=True)
+    xp = Column(Integer, nullable=False, index=True)
+    xp_lair = Column(Integer, nullable=True)
+    creature_type = Column(String, nullable=False, index=True)
+    creature_tags = Column(JSONType, nullable=False, default=list)
+    size = Column(String, nullable=False, default="")
+    alignment = Column(JSONType, nullable=False, default=list)
+    # NULL, если в источнике только текстовое значение (special)
+    ac = Column(Integer, nullable=True)
+    hp_avg = Column(Integer, nullable=True)
+    environment = Column(JSONType, nullable=False, default=list)
+    treasure = Column(JSONType, nullable=False, default=list)
+    group_name = Column(String, nullable=True)
+    is_legendary = Column(Boolean, nullable=False, default=False)
+    has_lair = Column(Boolean, nullable=False, default=False)
+    has_spellcasting = Column(Boolean, nullable=False, default=False)
+    can_fly = Column(Boolean, nullable=False, default=False)
+    can_swim = Column(Boolean, nullable=False, default=False)
+    can_burrow = Column(Boolean, nullable=False, default=False)
+    combat_tags = Column(JSONType, nullable=False, default=dict)
+    statblock = Column(JSONType, nullable=False, default=dict)
+
+
+class EncounterTable(Base):
+    __tablename__ = "encounter_tables"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False)
+    table_type = Column(String, nullable=False)  # hexcrawl_2d6, region_d100, region_d20, single
+    dice_formula = Column(String, nullable=False)  # 2d6, 1d100, 1d20, single
+    environment = Column(String, nullable=True)
+    party_size = Column(Integer, nullable=False, default=4)
+    party_level = Column(Integer, nullable=False, default=1)
+    notes = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+    entries = relationship(
+        "EncounterEntry",
+        back_populates="table",
+        cascade="all, delete-orphan",
+        order_by="(EncounterEntry.roll_min, EncounterEntry.id)",
+    )
+
+
+class EncounterEntry(Base):
+    __tablename__ = "encounter_entries"
+
+    id = Column(Integer, primary_key=True)
+    table_id = Column(
+        Integer, ForeignKey("encounter_tables.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    roll_min = Column(Integer, nullable=False)
+    roll_max = Column(Integer, nullable=False)
+    title = Column(String, nullable=True)
+    is_empty = Column(Boolean, nullable=False, default=False)
+    is_locked = Column(Boolean, nullable=False, default=False)
+    target_difficulty = Column(String, nullable=True)  # low, moderate, high
+    condition_tag = Column(String, nullable=True)
+    situations = Column(JSONType, nullable=False, default=list)
+    notes = Column(Text, nullable=True)
+
+    table = relationship("EncounterTable", back_populates="entries")
+    monsters = relationship(
+        "EncounterEntryMonster",
+        back_populates="entry",
+        cascade="all, delete-orphan",
+        order_by="EncounterEntryMonster.id",
+    )
+
+
+class EncounterEntryMonster(Base):
+    __tablename__ = "encounter_entry_monsters"
+
+    id = Column(Integer, primary_key=True)
+    entry_id = Column(
+        Integer, ForeignKey("encounter_entries.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    monster_id = Column(
+        Integer, ForeignKey("monsters.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    count_formula = Column(String, nullable=False, default="1")
+    in_lair = Column(Boolean, nullable=False, default=False)
+
+    entry = relationship("EncounterEntry", back_populates="monsters")
+    monster = relationship("Monster")

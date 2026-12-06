@@ -1,0 +1,128 @@
+import { request } from "@/lib/api";
+import {
+  AutofillResult,
+  EntryCreate,
+  EntryMonsterCreate,
+  EntryMonsterUpdate,
+  EntryOut,
+  EntryUpdate,
+  EvaluateRequest,
+  EvaluateResult,
+  GenerationParams,
+  ImportResult,
+  MonsterFilters,
+  MonsterFull,
+  MonsterPage,
+  MonsterQuery,
+  RerollResult,
+  RollParams,
+  RollResult,
+  TableCreate,
+  TableOut,
+  TableSummary,
+  TableUpdate,
+} from "@/types/encounters";
+
+type Deleted = { status: string; deleted_id: number };
+
+function send<T>(method: string, path: string, body: unknown, fallback: string): Promise<T> {
+  return request<T>(
+    path,
+    body === undefined
+      ? { method }
+      : { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+    fallback,
+  );
+}
+
+function get<T>(path: string, fallback: string): Promise<T> {
+  return request<T>(path, { cache: "no-store" }, fallback);
+}
+
+// Монстры
+
+export function importMonsters(payload: unknown): Promise<ImportResult> {
+  return send("POST", "/monsters/import", payload, "Ошибка импорта монстров");
+}
+
+export function fetchMonsters(params: MonsterQuery): Promise<MonsterPage> {
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") query.set(key, String(value));
+  }
+  return get(`/monsters/?${query.toString()}`, "Ошибка загрузки бестиария");
+}
+
+export function fetchMonsterFilters(): Promise<MonsterFilters> {
+  return get("/monsters/filters", "Ошибка загрузки фильтров");
+}
+
+export function fetchMonster(id: number): Promise<MonsterFull> {
+  return get(`/monsters/${id}`, "Монстр не найден");
+}
+
+// Таблицы
+
+export function fetchTables(): Promise<TableSummary[]> {
+  return get("/encounters/tables", "Не удалось загрузить список таблиц");
+}
+
+export function fetchTable(id: number): Promise<TableOut> {
+  return get(`/encounters/tables/${id}`, "Не удалось загрузить таблицу");
+}
+
+export function createTable(payload: TableCreate): Promise<TableOut> {
+  return send("POST", "/encounters/tables", payload, "Ошибка создания таблицы");
+}
+
+export function updateTable(id: number, payload: TableUpdate): Promise<TableOut> {
+  return send("PATCH", `/encounters/tables/${id}`, payload, "Ошибка сохранения таблицы");
+}
+
+export function deleteTable(id: number): Promise<Deleted> {
+  return send("DELETE", `/encounters/tables/${id}`, undefined, "Ошибка удаления таблицы");
+}
+
+// Строки и монстры в строках
+
+export function createEntry(tableId: number, payload: EntryCreate): Promise<EntryOut> {
+  return send("POST", `/encounters/tables/${tableId}/entries`, payload, "Ошибка добавления строки");
+}
+
+export function updateEntry(entryId: number, payload: EntryUpdate): Promise<EntryOut> {
+  return send("PATCH", `/encounters/entries/${entryId}`, payload, "Ошибка сохранения строки");
+}
+
+export function deleteEntry(entryId: number): Promise<Deleted> {
+  return send("DELETE", `/encounters/entries/${entryId}`, undefined, "Ошибка удаления строки");
+}
+
+export function addEntryMonster(entryId: number, payload: EntryMonsterCreate): Promise<EntryOut> {
+  return send("POST", `/encounters/entries/${entryId}/monsters`, payload, "Ошибка добавления монстра");
+}
+
+export function updateEntryMonster(linkId: number, payload: EntryMonsterUpdate): Promise<EntryOut> {
+  return send("PATCH", `/encounters/entry-monsters/${linkId}`, payload, "Ошибка изменения монстра");
+}
+
+export function deleteEntryMonster(linkId: number): Promise<EntryOut> {
+  return send("DELETE", `/encounters/entry-monsters/${linkId}`, undefined, "Ошибка удаления монстра");
+}
+
+// Генерация, бросок, оценка
+
+export function autofillTable(tableId: number, params: GenerationParams): Promise<AutofillResult> {
+  return send("POST", `/encounters/tables/${tableId}/autofill`, params, "Ошибка автозаполнения");
+}
+
+export function rerollEntry(entryId: number, params: GenerationParams): Promise<RerollResult> {
+  return send("POST", `/encounters/entries/${entryId}/reroll`, params, "Ошибка переброса строки");
+}
+
+export function rollTable(tableId: number, params: RollParams): Promise<RollResult> {
+  return send("POST", `/encounters/tables/${tableId}/roll`, params, "Ошибка броска по таблице");
+}
+
+export function evaluateEncounter(payload: EvaluateRequest): Promise<EvaluateResult> {
+  return send("POST", "/encounters/evaluate", payload, "Ошибка оценки боя");
+}
