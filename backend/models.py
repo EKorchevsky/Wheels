@@ -44,8 +44,8 @@ class SpecialOrder(Base):
     __tablename__ = "special_orders"
 
     id = Column(Integer, primary_key=True, index=True)
-    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False)
-    item_id = Column(Integer, ForeignKey("items.id", ondelete="CASCADE"), nullable=False)
+    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True)
+    item_id = Column(Integer, ForeignKey("items.id", ondelete="CASCADE"), nullable=False, index=True)
     customer_name = Column(String, default="Партия")
     order_date = Column(Date, nullable=False)
     delivery_date = Column(Date, nullable=False)
@@ -60,8 +60,8 @@ class ShopInventory(Base):
     __tablename__ = "shop_inventory"
 
     id = Column(Integer, primary_key=True, index=True)
-    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False)
-    item_id = Column(Integer, ForeignKey("items.id"), nullable=False)
+    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True)
+    item_id = Column(Integer, ForeignKey("items.id"), nullable=False, index=True)
     target_date = Column(Date, nullable=False)
     quantity = Column(Integer, default=1)
     price = Column(Integer, nullable=False)
@@ -78,7 +78,7 @@ class ShopSnapshot(Base):
     __tablename__ = "shop_snapshots"
 
     id = Column(Integer, primary_key=True, index=True)
-    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False)
+    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True)
     created_at_sim_date = Column(Date, nullable=False)
     state_data = Column(JSON, nullable=False)
 
@@ -89,7 +89,7 @@ class ShopLog(Base):
     __tablename__ = "shop_logs"
 
     id = Column(Integer, primary_key=True, index=True)
-    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False)
+    shop_id = Column(Integer, ForeignKey("shops.id", ondelete="CASCADE"), nullable=False, index=True)
     date = Column(Date, nullable=False)
     message = Column(Text, nullable=False)
 

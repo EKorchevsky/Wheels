@@ -13,6 +13,7 @@
 ```text
 Wheels/
 ├── .env.example            # Шаблон переменных окружения
+├── alembic.ini             # Настройки Alembic
 ├── backend/
 │   ├── __init__.py
 │   ├── database.py         # Подключение к PostgreSQL (читает DATABASE_URL)
@@ -20,6 +21,7 @@ Wheels/
 │   ├── schemas.py          # Pydantic-схемы и таксономия предметов
 │   ├── services.py         # Бизнес-логика (караваны, NPC, снимки, заказы)
 │   ├── main.py             # FastAPI-приложение и маршруты (+ /health)
+│   ├── migrations/         # Миграции Alembic
 │   └── requirements.txt    # Зависимости Python
 └── frontend/
     ├── next.config.ts      # Конфигурация Next.js
@@ -48,7 +50,7 @@ Wheels/
 
 ### 1. База данных
 
-Создайте базу PostgreSQL `dnd_shop` и пропишите строку подключения в `.env` (`DATABASE_URL`). Таблицы создаются автоматически при старте backend.
+Создайте базу PostgreSQL `dnd_shop` и пропишите строку подключения в `.env` (`DATABASE_URL`). Таблицы создаются и обновляются миграциями Alembic (`alembic upgrade head`), а не при старте backend.
 
 ### 2. Backend
 
@@ -57,6 +59,7 @@ python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
 # Windows:     .venv\Scripts\activate
 pip install -r backend/requirements.txt
+alembic upgrade head   # из корня проекта, после каждого обновления кода
 uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 

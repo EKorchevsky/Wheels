@@ -1,6 +1,5 @@
 import json
 import os
-from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from typing import List, Optional
 
@@ -16,7 +15,7 @@ from sqlalchemy.orm.attributes import flag_modified
 import backend.models as models
 import backend.schemas as schemas
 import backend.services as services
-from backend.database import Base, engine, get_db
+from backend.database import get_db
 
 SORTABLE_ITEM_COLUMNS = {
     "id": models.Item.id,
@@ -31,13 +30,8 @@ MAX_IMPORT_BYTES = 5 * 1024 * 1024
 MAX_IMPORT_ERRORS = 20
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    Base.metadata.create_all(bind=engine)
-    yield
-
-
-app = FastAPI(title="DnD Shop Generator API", lifespan=lifespan)
+# Схемой БД управляет Alembic: перед запуском выполните `alembic upgrade head`
+app = FastAPI(title="DnD Shop Generator API")
 
 cors_origins = [
     origin.strip()
