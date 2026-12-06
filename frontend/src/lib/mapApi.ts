@@ -11,8 +11,12 @@ import type {
   InheritableField,
   MapCreatePayload,
   MapUpdatePayload,
+  PartyMovePayload,
+  PartyMoveResult,
   SelectedHex,
 } from "@/types/maps";
+
+export { mergeRuleset, mergeWatchState, defaultRuleset, defaultWatchState } from "@/lib/hexcrawlDefaults";
 
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
@@ -37,6 +41,14 @@ export function updateMap(id: number, payload: MapUpdatePayload): Promise<HexMap
     `/maps/${id}`,
     { method: "PATCH", headers: JSON_HEADERS, body: JSON.stringify(payload) },
     "Не удалось сохранить карту",
+  );
+}
+
+export function moveParty(id: number, payload: PartyMovePayload): Promise<PartyMoveResult> {
+  return request(
+    `/maps/${id}/party/move`,
+    { method: "POST", headers: JSON_HEADERS, body: JSON.stringify(payload) },
+    "Не удалось переместить партию",
   );
 }
 

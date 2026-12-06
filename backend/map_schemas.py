@@ -1,7 +1,7 @@
 from datetime import datetime
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 Orientation = Literal["flat", "pointy"]
 
@@ -14,6 +14,127 @@ class GridParams(BaseModel):
     offset_x: float = Field(0.0, ge=-100000, le=100000)
     offset_y: float = Field(0.0, ge=-100000, le=100000)
     zoom_threshold: float = Field(1.15, gt=0, le=50)
+
+
+# ---------- Хекскроул: правила и состояние пульта ----------
+
+DiceStr = str  # "1d12", "2d6+1" — формула кости, валидируется на клиенте/при броске
+
+
+class PaceConfig(BaseModel):
+    label: str = Field("", max_length=60)
+    miles_per_watch: float = Field(3, ge=0, le=1000)
+    perception_mod: int = Field(0, ge=-50, le=50)
+    navigation_mod: int = Field(0, ge=-50, le=50)
+    can_forage: bool = False
+
+
+def _default_paces() -> Dict[str, PaceConfig]:
+    return {
+        "fast": PaceConfig(label="Быстрый", miles_per_watch=4, perception_mod=-5, navigation_mod=-2, can_forage=False),
+        "normal": PaceConfig(label="Обычный", miles_per_watch=3, perception_mod=0, navigation_mod=0, can_forage=False),
+        "slow": PaceConfig(label="Медленный", miles_per_watch=2, perception_mod=0, navigation_mod=2, can_forage=True),
+        "explore": PaceConfig(label="Исследование", miles_per_watch=1, perception_mod=0, navigation_mod=0, can_forage=True),
+    }
+
+
+class EncounterCheckConfig(BaseModel):
+    dice: DiceStr = Field("1d12", max_length=30)
+    wandering_rolls_by_danger: Dict[str, List[int]] = Field(
+        default_factory=lambda: {"safe": [], "borderland": [1], "dangerous": [1, 2], "deadly": [1, 2, 3]}
+    )
+    exploration_rolls: List[int] = Field(default_factory=lambda: [12])
+    exploration_requires_movement: bool = True
+
+
+class HexTravelConfig(BaseModel):
+    miles_near_edge: float = Field(6, ge=0, le=1000)
+    miles_far_edge: float = Field(12, ge=0, le=1000)
+
+
+class VeerEntry(BaseModel):
+    min: int = 1
+    max: int = 1
+    direction: str = Field("", max_length=60)
+
+
+class NavigationConfig(BaseModel):
+    base_dc_by_biome: Dict[str, int] = Field(
+        default_factory=lambda: {
+            "forest": 15, "swamp": 15, "grassland": 10, "coastal": 10,
+            "mountain": 15, "underdark": 15, "default": 12,
+        }
+    )
+    veer_dice: DiceStr = Field("1d10", max_length=30)
+    veer_table: List[VeerEntry] = Field(
+        default_factory=lambda: [
+            VeerEntry(min=1, max=2, direction="Налево на 60°"),
+            VeerEntry(min=3, max=4, direction="Налево на 30°"),
+            VeerEntry(min=5, max=6, direction="Направо на 30°"),
+            VeerEntry(min=7, max=8, direction="Направо на 60°"),
+            VeerEntry(min=9, max=10, direction="Назад (на 180°)"),
+        ]
+    )
+
+
+class ReactionEntry(BaseModel):
+    min: Optional[int] = None  # None = без нижней границы
+    max: Optional[int] = None  # None = без верхней границы
+    label: str = Field("", max_length=60)
+
+
+class WanderingDetailsConfig(BaseModel):
+    sign_lair_dice: DiceStr = Field("1d6", max_length=30)
+    sign_rolls: List[int] = Field(default_factory=lambda: [1, 2])
+    lair_rolls: List[int] = Field(default_factory=lambda: [6])
+    distance_dice: DiceStr = Field("2d6", max_length=30)
+    distance_multipliers: Dict[str, float] = Field(
+        default_factory=lambda: {"poor": 10, "moderate": 20, "clear": 60}
+    )
+    reaction_dice: DiceStr = Field("2d6", max_length=30)
+    reaction_table: List[ReactionEntry] = Field(
+        default_factory=lambda: [
+            ReactionEntry(min=None, max=2, label="Враждебны"),
+            ReactionEntry(min=3, max=5, label="Недружелюбны"),
+            ReactionEntry(min=6, max=8, label="Осторожны"),
+            ReactionEntry(min=9, max=11, label="Благосклонны"),
+            ReactionEntry(min=12, max=None, label="Дружелюбны"),
+        ]
+    )
+
+
+class RulesetConfig(BaseModel):
+    watches_per_day: int = Field(6, ge=1, le=48)
+    hours_per_watch: int = Field(4, ge=1, le=24)
+    ration_watch: int = Field(6, ge=1, le=48)
+    encounter_check: EncounterCheckConfig = Field(default_factory=EncounterCheckConfig)
+    paces: Dict[str, PaceConfig] = Field(default_factory=_default_paces)
+    hex_travel: HexTravelConfig = Field(default_factory=HexTravelConfig)
+    navigation: NavigationConfig = Field(default_factory=NavigationConfig)
+    wandering_details: WanderingDetailsConfig = Field(default_factory=WanderingDetailsConfig)
+
+
+class WatchTick(BaseModel):
+    id: str = Field(..., max_length=64)
+    label: str = Field("", max_length=200)
+    remaining_watches: int = Field(1, ge=0, le=100000)
+    note: str = Field("", max_length=2000)
+
+
+class StandingOrder(BaseModel):
+    id: str = Field(..., max_length=64)
+    character_name: str = Field("", max_length=100)
+    role: str = Field("", max_length=60)
+    skill_bonus: int = Field(0, ge=-50, le=50)
+    passive_perception: int = Field(10, ge=0, le=60)
+    default_action: str = Field("", max_length=300)
+
+
+class WatchState(BaseModel):
+    current_watch: int = Field(1, ge=1, le=48)
+    progress_miles: float = Field(0, ge=0, le=100000)
+    ticks: List[WatchTick] = Field(default_factory=list)
+    standing_orders: List[StandingOrder] = Field(default_factory=list)
 
 
 class MapCreate(GridParams):
@@ -29,6 +150,8 @@ class MapUpdate(BaseModel):
     offset_x: Optional[float] = Field(None, ge=-100000, le=100000)
     offset_y: Optional[float] = Field(None, ge=-100000, le=100000)
     zoom_threshold: Optional[float] = Field(None, gt=0, le=50)
+    ruleset_config: Optional[RulesetConfig] = None
+    watch_state: Optional[WatchState] = None
 
 
 class HexCellOut(BaseModel):
@@ -77,7 +200,29 @@ class MapOut(GridParams):
     party_r6: Optional[int] = None
     travel_day: int = 1
     created_at: Optional[datetime] = None
+    ruleset_config: RulesetConfig = Field(default_factory=RulesetConfig)
+    watch_state: WatchState = Field(default_factory=WatchState)
+
+    @field_validator("ruleset_config", "watch_state", mode="before")
+    @classmethod
+    def _none_to_defaults(cls, v, info):
+        # У старых карт колонки NULL -> подставляем дефолты
+        if v is None:
+            return RulesetConfig() if info.field_name == "ruleset_config" else WatchState()
+        return v
 
 
 class MapDetail(MapOut):
     cells: List[HexCellOut] = []
+
+
+class PartyMove(BaseModel):
+    party_q6: int = Field(..., ge=-100000, le=100000)
+    party_r6: int = Field(..., ge=-100000, le=100000)
+    travel_day: Optional[int] = Field(None, ge=1, le=1000000)
+    auto_explore: bool = False
+
+
+class PartyMoveOut(MapOut):
+    # Ячейка, изменённая авто-разведкой (None, если статус не менялся)
+    cell: Optional[HexCellOut] = None

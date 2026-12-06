@@ -4,6 +4,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    JSON,
     String,
     Text,
     UniqueConstraint,
@@ -34,6 +35,10 @@ class HexMap(Base):
     party_q6 = Column(Integer, nullable=True)
     party_r6 = Column(Integer, nullable=True)
     travel_day = Column(Integer, nullable=False, default=1, server_default="1")
+
+    # Правила хекскроула и состояние пульта (None у старых карт -> дефолты в схеме)
+    ruleset_config = Column(JSON, nullable=True)
+    watch_state = Column(JSON, nullable=True)
 
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 

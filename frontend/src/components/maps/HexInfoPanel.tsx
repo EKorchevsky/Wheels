@@ -37,6 +37,7 @@ interface Props {
   grid: GridParams;
   cells: Map<string, HexCell>;
   onCellChanged: (cell: HexCell) => void;
+  playerMode?: boolean;
 }
 
 export default function HexInfoPanel(props: Props) {
@@ -49,8 +50,31 @@ export default function HexInfoPanel(props: Props) {
       </section>
     );
   }
+  if (props.playerMode) return <PlayerHexView selected={selected} cells={props.cells} />;
   // key: форма пересоздаётся при смене гекса
   return <HexEditor key={cellKey(selected.scale, selected.q, selected.r)} {...props} selected={selected} />;
+}
+
+/** Режим игрока: только разведка и публичные заметки. */
+function PlayerHexView({ selected, cells }: { selected: SelectedHex; cells: Map<string, HexCell> }) {
+  const own = cells.get(cellKey(selected.scale, selected.q, selected.r)) ?? null;
+  const status = (own?.discovery_status ?? "unknown") as DiscoveryStatus;
+  const known = status !== "unknown";
+  return (
+    <section className="space-y-1.5">
+      <h3 className="text-sm font-semibold text-zinc-200">
+        Гекс {selected.scale}{" "}
+        <span className="font-normal text-zinc-400">
+          ({selected.q}, {selected.r})
+        </span>
+      </h3>
+      <p className="text-xs text-zinc-400">
+        Статус: <span className="text-zinc-100">{STATUS_LABELS[status]}</span>
+      </p>
+      {known && own?.region_name && <p className="text-sm text-zinc-100">{own.region_name}</p>}
+      {known && own?.notes_public && <p className="text-xs text-zinc-300 whitespace-pre-wrap">{own.notes_public}</p>}
+    </section>
+  );
 }
 
 function Field({

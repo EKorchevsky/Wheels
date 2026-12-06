@@ -18,6 +18,8 @@ from backend.map_schemas import (
     MapDetail,
     MapOut,
     MapUpdate,
+    PartyMove,
+    PartyMoveOut,
 )
 from backend.models import EncounterTable
 
@@ -111,6 +113,8 @@ def update_map(map_id: int, payload: MapUpdate, db: Session = Depends(get_db)):
         value = getattr(payload, field)
         if value is None:
             continue  # все поля NOT NULL
+        if field in ("ruleset_config", "watch_state"):
+            value = value.model_dump()  # JSON-колонки хранят нормализованный словарь
         setattr(hex_map, field, value)
     db.commit()
     db.refresh(hex_map)
@@ -185,6 +189,35 @@ def upsert_cell(
     db.commit()
     db.refresh(cell)
     return cell
+
+
+@router.post("/{map_id}/party/move", response_model=PartyMoveOut)
+def move_party(map_id: int, payload: PartyMove, db: Session = Depends(get_db)):
+    hex_map = get_map_or_404(db, map_id)
+    hex_map.party_q6 = payload.party_q6
+    hex_map.party_r6 = payload.party_r6
+    if payload.travel_day is not None:
+        hex_map.travel_day = payload.travel_day
+
+    changed: Optional[HexCell] = None
+    if payload.auto_explore:
+        cell = _find_cell(db, map_id, "6m", payload.party_q6, payload.party_r6)
+        if cell is None:
+            cell = HexCell(
+                map_id=map_id, scale="6m", q=payload.party_q6, r=payload.party_r6, discovery_status="explored"
+            )
+            db.add(cell)
+            changed = cell
+        elif cell.discovery_status in ("unknown", "rumored"):
+            cell.discovery_status = "explored"
+            changed = cell
+    db.commit()
+    db.refresh(hex_map)
+    result = PartyMoveOut.model_validate(hex_map)
+    if changed is not None:
+        db.refresh(changed)
+        result.cell = HexCellOut.model_validate(changed)
+    return result
 
 
 @router.delete("/{map_id}/cells/{scale}/{q}/{r}", response_model=HexCellOut)

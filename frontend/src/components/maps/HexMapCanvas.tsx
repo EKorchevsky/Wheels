@@ -2,9 +2,9 @@
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Maximize, Minus, Plus } from "lucide-react";
-import { axialToPixel, hexCorners, pixelToAxial, radius6, type Point } from "@/lib/hexMath";
+import { axialToPixel, getParent12mHex, hexCorners, pixelToAxial, radius6, type Point } from "@/lib/hexMath";
 import { mapImageSrc } from "@/lib/mapApi";
-import type { GridParams, HexCell, SelectedHex } from "@/types/maps";
+import type { GridParams, HexCell, PartyState, SelectedHex } from "@/types/maps";
 
 const TIER_COLORS: Record<number, string> = {
   1: "#4ade80",
@@ -56,6 +56,8 @@ interface Props {
   rulerA: Point | null;
   rulerB: Point | null;
   onRulerPoint: (p: Point) => void;
+  party: PartyState | null;
+  playerMode: boolean;
 }
 
 const MIN_SCALE = 0.05;
@@ -78,6 +80,8 @@ export default function HexMapCanvas({
   rulerA,
   rulerB,
   onRulerPoint,
+  party,
+  playerMode,
 }: Props) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -289,7 +293,8 @@ export default function HexMapCanvas({
         const c = axialToPixel(cell.q, cell.r, orientation, R6, ox, oy);
         if (!visible(c, R6)) continue;
         const fs = Math.max(R6 * 0.24, 9 * px);
-        if (cell.region_name) label(cell.region_name, c.x, c.y - fs * 0.6, fs, "#f4f4f5");
+        const hideDm = playerMode && cell.discovery_status === "unknown";
+        if (cell.region_name && !hideDm) label(cell.region_name, c.x, c.y - fs * 0.6, fs, "#f4f4f5");
         const dotColor = STATUS_COLORS[cell.discovery_status];
         if (dotColor) {
           ctx.beginPath();
@@ -300,7 +305,7 @@ export default function HexMapCanvas({
           ctx.strokeStyle = "rgba(0,0,0,0.8)";
           ctx.stroke();
         }
-        if (cell.encounter_table_id !== null) label("⚔", c.x + R6 * 0.45, c.y + R6 * 0.5, fs * 1.1, "#fbbf24");
+        if (!playerMode && cell.encounter_table_id !== null) label("⚔", c.x + R6 * 0.45, c.y + R6 * 0.5, fs * 1.1, "#fbbf24");
       }
     }
 
@@ -320,6 +325,33 @@ export default function HexMapCanvas({
         ctx.stroke();
       };
       drawSel(selected.scale, selected.q, selected.r, "#38bdf8", "rgba(56,189,248,0.25)", 3);
+    }
+
+    // Маркер партии: на 6m — центр гекса, на 12m — родительский 12-мильный гекс
+    if (party) {
+      const c = showSix
+        ? axialToPixel(party.q, party.r, orientation, R6, ox, oy)
+        : (() => {
+            const pq = getParent12mHex(party.q, party.r, orientation, R12, ox, oy);
+            return axialToPixel(pq.q, pq.r, orientation, R12, ox, oy);
+          })();
+      const rad = Math.max((showSix ? R6 : R12) * 0.32, 9 * px);
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, rad * 1.35, 0, Math.PI * 2);
+      ctx.fillStyle = "rgba(244,63,94,0.3)";
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, rad, 0, Math.PI * 2);
+      ctx.fillStyle = "#f43f5e";
+      ctx.fill();
+      ctx.lineWidth = 2.5 * px;
+      ctx.strokeStyle = "#fff";
+      ctx.stroke();
+      ctx.font = `700 ${rad * 1.1}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillStyle = "#fff";
+      ctx.fillText("П", c.x, c.y + px);
     }
     ctx.restore();
 
@@ -358,7 +390,7 @@ export default function HexMapCanvas({
       }
       dot(rulerA);
     }
-  }, [view, size, image, imageUrl, width, height, grid, selected, cells, rulerA, rulerB]);
+  }, [view, size, image, imageUrl, width, height, grid, selected, cells, rulerA, rulerB, party, playerMode]);
 
   const toWorld = (e: React.PointerEvent): Point | null => {
     const v = viewRef.current;

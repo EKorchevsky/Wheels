@@ -86,6 +86,13 @@ export function getParent12mHex(
   return pixelToAxial(c.x, c.y, orientation, hexRadiusPx, offsetX, offsetY);
 }
 
+/** Расстояние между гексами в осевых координатах (в гексах). */
+export function hexDistance(q1: number, r1: number, q2: number, r2: number): number {
+  const dq = q2 - q1;
+  const dr = r2 - r1;
+  return (Math.abs(dq) + Math.abs(dr) + Math.abs(dq + dr)) / 2;
+}
+
 /** Вершины гекса (6 точек) для отрисовки. */
 export function hexCorners(center: Point, radius: number, orientation: Orientation): Point[] {
   const start = orientation === "flat" ? 0 : 30;

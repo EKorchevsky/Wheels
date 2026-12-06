@@ -35,6 +35,8 @@ export interface HexMapSummary extends GridParams {
   party_r6: number | null;
   travel_day: number;
   created_at: string | null;
+  ruleset_config?: HexcrawlRulesetConfig | null;
+  watch_state?: HexcrawlWatchState | null;
 }
 
 export interface HexMapDetail extends HexMapSummary {
@@ -47,7 +49,28 @@ export interface MapCreatePayload extends Partial<GridParams> {
   image_height?: number;
 }
 
-export type MapUpdatePayload = Partial<GridParams> & { name?: string };
+export type MapUpdatePayload = Partial<GridParams> & {
+  name?: string;
+  ruleset_config?: HexcrawlRulesetConfig;
+  watch_state?: HexcrawlWatchState;
+};
+
+export interface PartyMovePayload {
+  party_q6: number;
+  party_r6: number;
+  travel_day?: number;
+  auto_explore?: boolean;
+}
+
+export interface PartyMoveResult extends HexMapSummary {
+  /** Ячейка, изменённая авто-разведкой */
+  cell: HexCell | null;
+}
+
+export interface PartyState {
+  q: number;
+  r: number;
+}
 
 export type DiscoveryStatus = "unknown" | "rumored" | "explored" | "cleared";
 export type DangerLevel = "safe" | "borderland" | "dangerous" | "deadly";
@@ -79,4 +102,87 @@ export interface SelectedHex {
   scale: HexScale;
   q: number;
   r: number;
+}
+
+// ---------- Хекскроул: правила и состояние пульта ----------
+
+export type PaceKey = "fast" | "normal" | "slow" | "explore";
+
+export interface PaceConfig {
+  label: string;
+  miles_per_watch: number;
+  perception_mod: number;
+  navigation_mod: number;
+  can_forage: boolean;
+}
+
+export interface VeerEntry {
+  min: number;
+  max: number;
+  direction: string;
+}
+
+export interface ReactionEntry {
+  min: number | null;
+  max: number | null;
+  label: string;
+}
+
+export interface HexcrawlRulesetConfig {
+  watches_per_day: number;
+  hours_per_watch: number;
+  ration_watch: number;
+  encounter_check: {
+    dice: string;
+    wandering_rolls_by_danger: Record<DangerLevel, number[]>;
+    exploration_rolls: number[];
+    exploration_requires_movement: boolean;
+  };
+  paces: Record<string, PaceConfig>;
+  hex_travel: { miles_near_edge: number; miles_far_edge: number };
+  navigation: {
+    base_dc_by_biome: Record<string, number>;
+    veer_dice: string;
+    veer_table: VeerEntry[];
+  };
+  wandering_details: {
+    sign_lair_dice: string;
+    sign_rolls: number[];
+    lair_rolls: number[];
+    distance_dice: string;
+    distance_multipliers: { poor: number; moderate: number; clear: number };
+    reaction_dice: string;
+    reaction_table: ReactionEntry[];
+  };
+}
+
+export interface WatchTick {
+  id: string;
+  label: string;
+  remaining_watches: number;
+  note: string;
+}
+
+export type StandingRole =
+  | "Навигатор"
+  | "Дозорный"
+  | "Погонщик"
+  | "Разведчик"
+  | "Следопыт"
+  | "Добытчик";
+
+export interface StandingOrder {
+  id: string;
+  character_name: string;
+  role: string;
+  skill_bonus: number;
+  passive_perception: number;
+  default_action: string;
+}
+
+export interface HexcrawlWatchState {
+  current_watch: number;
+  progress_miles: number;
+  ticks: WatchTick[];
+  standing_orders: StandingOrder[];
 }
