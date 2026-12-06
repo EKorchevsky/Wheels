@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { ClipboardCopy, Dices } from "lucide-react";
+import { ClipboardCopy, Coins, Dices } from "lucide-react";
 import { rollTable } from "@/lib/encounterApi";
 import { AttitudePreset, RollResult, TableOut } from "@/types/encounters";
 import {
@@ -79,10 +79,12 @@ export default function RollPanel({
   table,
   lock,
   onOpenMonster,
+  onLoot,
 }: {
   table: TableOut;
   lock: ActionLock;
   onOpenMonster: (id: number) => void;
+  onLoot: (entryId: number, counts: Map<number, number>) => void;
 }) {
   const [preset, setPreset] = useState<AttitudePreset>("1d12");
   const [rolled, setRolled] = useState<{ result: RollResult; slot: string; markdown: string } | null>(null);
@@ -155,6 +157,17 @@ export default function RollPanel({
               </div>
               {result.difficulty && <DifficultyBadge value={result.difficulty} />}
             </div>
+            {result.entry_id !== null && result.monsters.length > 0 && (
+              <button
+                type="button"
+                onClick={() =>
+                  onLoot(result.entry_id!, new Map(result.monsters.map((m) => [m.monster_id, m.count])))
+                }
+                className={BTN}
+              >
+                <Coins className="w-3.5 h-3.5" /> Добыча
+              </button>
+            )}
             <button type="button" onClick={handleCopy} className={BTN}>
               <ClipboardCopy className="w-3.5 h-3.5" />
               {copied ? "Скопировано" : "Копировать сцену в Markdown"}

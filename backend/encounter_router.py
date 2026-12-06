@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, selectinload
 import backend.encounter_data as data
 import backend.encounter_schemas as schemas
 import backend.encounter_services as services
+import backend.loot_service as loot_service
 import backend.models as models
 from backend.database import get_db
 
@@ -560,3 +561,8 @@ def evaluate(payload: schemas.EvaluateRequest, db: Session = Depends(get_db)):
         for item in payload.monsters
     ]
     return services.evaluate(items, payload.party_size, payload.party_level)
+
+
+@router.post("/encounters/loot/generate", response_model=schemas.LootResponse, tags=ENCOUNTERS)
+def generate_loot(payload: schemas.LootRequest, db: Session = Depends(get_db)):
+    return loot_service.generate_loot(db, payload)

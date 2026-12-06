@@ -366,3 +366,72 @@ class EvaluateResult(BaseModel):
     xp: XPRange
     difficulty: DifficultyRange
     warnings: List[str]
+
+
+# -------------------------------------------------------------------------
+# Генератор лута
+# -------------------------------------------------------------------------
+
+
+class LootMonster(BaseModel):
+    cr: float = Field(ge=0, le=30)
+    count: int = Field(1, ge=1, le=1000)
+    treasure: List[str] = Field(default_factory=list)
+
+
+class LootRequest(BaseModel):
+    mode: Literal["individual", "hoard", "auto"] = "auto"
+    monsters: List[LootMonster] = Field(default_factory=list, max_length=50)
+    cr: Optional[float] = Field(None, ge=0, le=30)
+    theme: Optional[str] = None
+    hoard_multiplier: Literal[1, 2] = 1
+    include_flavor: bool = False
+    split_valuables: bool = True
+
+    @model_validator(mode="after")
+    def _need_source(self):
+        if not self.monsters and self.cr is None:
+            raise ValueError("Укажите монстров или cr")
+        return self
+
+
+class LootCoins(BaseModel):
+    gp: int = 0
+    pp: int = 0
+
+
+class LootValuable(BaseModel):
+    kind: Literal["gem", "art", "bullion", "goods"]
+    name: str
+    value_gp: int
+    count: int
+
+
+class LootFlavor(BaseModel):
+    creator: str
+    history: str
+    minor_property: str
+    quirk: str
+
+
+class LootMagicItem(BaseModel):
+    rarity: str
+    roll: int
+    item_id: Optional[int] = None
+    name: str
+    category: Optional[str] = None
+    sub_category: Optional[str] = None
+    base_price: Optional[int] = None
+    source_url: Optional[str] = None
+    flavor: Optional[LootFlavor] = None
+
+
+class LootResponse(BaseModel):
+    mode: Literal["individual", "hoard"]
+    tier: int
+    max_cr: float
+    rolled: str
+    coins: LootCoins
+    valuables: List[LootValuable]
+    magic_items: List[LootMagicItem]
+    total_gp: int

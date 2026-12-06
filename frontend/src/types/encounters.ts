@@ -305,3 +305,60 @@ export interface EvaluateResult {
   difficulty: DifficultyRange;
   warnings: string[];
 }
+
+// Генератор лута
+
+export type LootMode = "individual" | "hoard" | "auto";
+
+export interface LootMonster {
+  cr: number;
+  count: number;
+  treasure: string[];
+}
+
+export interface LootGenerateRequest {
+  mode?: LootMode;
+  monsters?: LootMonster[];
+  cr?: number | null;
+  theme?: string | null;
+  hoard_multiplier?: 1 | 2;
+  include_flavor?: boolean;
+  split_valuables?: boolean;
+}
+
+export interface LootValuable {
+  kind: "gem" | "art" | "bullion" | "goods";
+  name: string;
+  value_gp: number;
+  count: number;
+}
+
+export interface LootFlavor {
+  creator: string;
+  history: string;
+  minor_property: string;
+  quirk: string;
+}
+
+export interface LootMagicItem {
+  rarity: string;
+  roll: number;
+  item_id: number | null;
+  name: string;
+  category: string | null;
+  sub_category: string | null;
+  base_price: number | null;
+  source_url: string | null;
+  flavor: LootFlavor | null;
+}
+
+export interface LootGenerateResponse {
+  mode: "individual" | "hoard";
+  tier: number;
+  max_cr: number;
+  rolled: string;
+  coins: { gp: number; pp: number };
+  valuables: LootValuable[];
+  magic_items: LootMagicItem[];
+  total_gp: number;
+}

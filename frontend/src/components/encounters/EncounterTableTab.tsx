@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Check, Download, Lock, LockOpen, Pencil, Plus, RefreshCw, Settings, Trash2 } from "lucide-react";
+import { Check, Coins, Download, Lock, LockOpen, Pencil, Plus, RefreshCw, Settings, Trash2 } from "lucide-react";
 import { exportTableToFoundryJson, exportTableToMarkdown } from "@/lib/encounterExport";
 import {
   autofillTable,
@@ -17,6 +17,7 @@ import {
 import {
   EntryOut,
   GenerationParams,
+  LootMonster,
   MonsterFilters,
   TableOut,
   TableSummary,
@@ -25,6 +26,7 @@ import {
 } from "@/types/encounters";
 import AutofillPanel, { DEFAULT_PARAMS } from "./AutofillPanel";
 import EntryEditorModal from "./EntryEditorModal";
+import LootModal from "./LootModal";
 import RollPanel, { rangeLabel } from "./RollPanel";
 import StatblockModal from "./StatblockModal";
 import {
@@ -178,12 +180,33 @@ function TableForm({
 // Строка таблицы
 // -------------------------------------------------------------------------
 
+/** Число особей из формулы количества: "3" или "2d4" (берётся среднее). */
+function countFromFormula(formula: string): number {
+  const dice = /^(\d+)d(\d+)(?:\s*([+-])\s*(\d+))?$/.exec(formula.trim());
+  if (dice) {
+    const base = (Number(dice[1]) * (Number(dice[2]) + 1)) / 2;
+    const add = dice[3] ? (dice[3] === "-" ? -1 : 1) * Number(dice[4]) : 0;
+    return Math.max(1, Math.round(base + add));
+  }
+  const n = parseInt(formula, 10);
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
+
+function lootMonsters(entry: EntryOut, counts?: Map<number, number>): LootMonster[] {
+  return entry.monsters.map((m) => ({
+    cr: m.monster.cr_numeric,
+    count: counts?.get(m.monster_id) ?? countFromFormula(m.count_formula),
+    treasure: m.monster.treasure,
+  }));
+}
+
 function EntryRow({
   entry,
   dice,
   busy,
   onToggleLock,
   onReroll,
+  onLoot,
   onEdit,
   onDelete,
   onOpenMonster,
@@ -193,6 +216,7 @@ function EntryRow({
   busy: boolean;
   onToggleLock: () => void;
   onReroll: () => void;
+  onLoot: () => void;
   onEdit: () => void;
   onDelete: () => void;
   onOpenMonster: (id: number) => void;
@@ -274,6 +298,11 @@ function EntryRow({
         <button type="button" onClick={onReroll} disabled={busy || entry.is_locked} title="Перебросить строку" className={BTN_ICON}>
           <RefreshCw className="w-3.5 h-3.5" />
         </button>
+        {entry.monsters.length > 0 && (
+          <button type="button" onClick={onLoot} title="Добыча" className={BTN_ICON}>
+            <Coins className="w-3.5 h-3.5" />
+          </button>
+        )}
         <button type="button" onClick={onEdit} disabled={busy} title="Редактировать" className={BTN_ICON}>
           <Pencil className="w-3.5 h-3.5" />
         </button>
@@ -427,6 +456,8 @@ function TableWorkspace({
   const [editingTable, setEditingTable] = useState(false);
   const [editor, setEditor] = useState<{ entry: EntryOut | null } | null>(null);
   const [monsterId, setMonsterId] = useState<number | null>(null);
+  const [loot, setLoot] = useState<{ title: string; monsters: LootMonster[] } | null>(null);
+  const closeLoot = useCallback(() => setLoot(null), []);
   const closeStatblock = useCallback(() => setMonsterId(null), []);
 
   useEffect(() => {
@@ -553,7 +584,15 @@ function TableWorkspace({
         onAutofill={handleAutofill}
       />
 
-      <RollPanel table={table} lock={lock} onOpenMonster={setMonsterId} />
+      <RollPanel
+        table={table}
+        lock={lock}
+        onOpenMonster={setMonsterId}
+        onLoot={(entryId, counts) => {
+          const entry = table.entries.find((e) => e.id === entryId);
+          if (entry) setLoot({ title: entry.title ?? "Бросок по таблице", monsters: lootMonsters(entry, counts) });
+        }}
+      />
 
       {error && <ErrorBox message={error} />}
       {(notices.length > 0 || table.warnings.length > 0) && (
@@ -574,6 +613,7 @@ function TableWorkspace({
             onOpenMonster={setMonsterId}
             onEdit={() => setEditor({ entry })}
             onReroll={() => handleReroll(entry)}
+            onLoot={() => setLoot({ title: entry.title ?? "Строка таблицы", monsters: lootMonsters(entry) })}
             onToggleLock={() =>
               mutate(async () => {
                 await updateEntry(entry.id, { is_locked: !entry.is_locked });
@@ -616,6 +656,7 @@ function TableWorkspace({
           }}
         />
       )}
+      {loot && <LootModal title={loot.title} monsters={loot.monsters} onClose={closeLoot} />}
       {monsterId !== null && (
         <StatblockModal key={monsterId} monsterId={monsterId} onClose={closeStatblock} />
       )}

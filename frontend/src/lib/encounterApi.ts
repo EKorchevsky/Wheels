@@ -10,6 +10,8 @@ import {
   EvaluateResult,
   GenerationParams,
   ImportResult,
+  LootGenerateRequest,
+  LootGenerateResponse,
   MonsterFilters,
   MonsterFull,
   MonsterPage,
@@ -136,4 +138,8 @@ export function rollTable(tableId: number, params: RollParams): Promise<RollResu
 
 export function evaluateEncounter(payload: EvaluateRequest): Promise<EvaluateResult> {
   return send("POST", "/encounters/evaluate", payload, "Ошибка оценки боя");
+}
+
+export function generateLoot(payload: LootGenerateRequest): Promise<LootGenerateResponse> {
+  return send("POST", "/encounters/loot/generate", payload, "Ошибка генерации добычи");
 }
