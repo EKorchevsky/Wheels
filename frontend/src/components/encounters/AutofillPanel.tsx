@@ -1,9 +1,25 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Wand2 } from "lucide-react";
-import { Difficulty, GenerationParams, MonsterFilters, TableType } from "@/types/encounters";
+import { fetchPoolPreview } from "@/lib/encounterApi";
 import {
+  Difficulty,
+  GenerationParams,
+  MonsterFilters,
+  PoolPreviewResponse,
+  TableType,
+} from "@/types/encounters";
+import {
+  Accordion,
+  Chips,
+  clearExtended,
+  countSelected,
+  errorMessage,
+  EXT_BOOL_LABELS,
+  ExtChips,
+  extOptions,
+  TriState,
   biomeLabel,
   biomeOptions,
   BTN,
@@ -20,58 +36,14 @@ const DAMAGE_TAGS: [string, string][] = [
   ["F", "огонь"], ["O", "силовое поле"], ["L", "электричество"], ["N", "некротический"],
   ["I", "яд"], ["Y", "психический"], ["R", "излучение"], ["T", "звук"],
 ];
-const MISC_TAGS: [string, string][] = [
-  ["MA", "ближние атаки"], ["RA", "дальние атаки"], ["RCH", "досягаемость"], ["THW", "метательное"],
-];
 const ALIGNMENTS: [string, string][] = [
   ["L", "законные"], ["C", "хаотичные"], ["G", "добрые"], ["E", "злые"], ["N", "нейтральные"],
   ["U", "без мировоззрения"],
 ];
 
 type ListKey =
-  | "anchor_types" | "creature_types" | "sources" | "damage_tags" | "misc_tags"
+  | "anchor_types" | "creature_types" | "sources" | "damage_tags"
   | "alignments" | "exclude_alignments";
-
-function Chips({
-  label,
-  options,
-  selected,
-  onChange,
-}: {
-  label: string;
-  options: [string, string][];
-  selected: string[];
-  onChange: (value: string[]) => void;
-}) {
-  if (options.length === 0) return null;
-  return (
-    <div className="space-y-1">
-      <p className="text-xs text-zinc-400">{label}</p>
-      <div className="flex flex-wrap gap-1.5">
-        {options.map(([value, text]) => {
-          const active = selected.includes(value);
-          return (
-            <button
-              type="button"
-              key={value}
-              aria-pressed={active}
-              onClick={() =>
-                onChange(active ? selected.filter((v) => v !== value) : [...selected, value])
-              }
-              className={`px-2 py-1 rounded-lg text-xs transition cursor-pointer ${
-                active
-                  ? "bg-zinc-200 text-zinc-950 font-medium"
-                  : "bg-zinc-950 border border-zinc-800 text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              {text}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-}
 
 export const DEFAULT_PARAMS: GenerationParams = {
   environment: null,
@@ -85,7 +57,67 @@ export const DEFAULT_PARAMS: GenerationParams = {
   use_dice_counts: true,
 };
 
+const MISC_FALLBACK: [string, string][] = [
+  ["MA", "Ближние атаки"], ["RA", "Дальние атаки"], ["RCH", "Досягаемость"], ["THW", "Метательное"],
+];
+
+const COMBAT_KEYS = ["damage_tags", "conditions", "saves", "action_tags", "trait_tags", "misc_tags"];
+const SENSE_KEYS = [
+  "sense_tags", "movement_tags", "damage_immunities", "damage_resistances",
+  "has_lair", "has_bonus_action", "has_reaction", "has_telepathy",
+];
+const FACTION_KEYS = ["creature_tags", "treasure"];
+
+/** Живой счётчик пула: debounce 300 мс, устаревшие ответы отбрасываются. */
+function PoolCounter({ tableId, params }: { tableId: number; params: GenerationParams }) {
+  const [state, setState] = useState<{
+    key: string;
+    data: PoolPreviewResponse | null;
+    error: string | null;
+  } | null>(null);
+  const key = JSON.stringify(params);
+
+  useEffect(() => {
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      fetchPoolPreview(tableId, JSON.parse(key) as GenerationParams)
+        .then((data) => {
+          if (!cancelled) setState({ key, data, error: null });
+        })
+        .catch((err: unknown) => {
+          if (!cancelled) setState({ key, data: null, error: errorMessage(err) });
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [tableId, key]);
+
+  const current = state && state.key === key ? state : null;
+  if (!current) return <span className="text-xs text-zinc-500">Подсчёт пула...</span>;
+  if (current.error || !current.data) {
+    return <span className="text-xs text-red-400">Пул: {current.error}</span>;
+  }
+  const { total, by_difficulty: d, warnings } = current.data;
+  const color = total === 0 ? "text-red-400" : total < 3 ? "text-amber-400" : "text-zinc-200";
+  return (
+    <div className="text-xs space-y-0.5" aria-live="polite">
+      <p>
+        <span className={`font-semibold ${color}`}>Подходит: {total}</span>
+        <span className="text-zinc-500">
+          {" "}· Низк: {d.low} · Сред: {d.moderate} · Выс: {d.high}
+        </span>
+      </p>
+      {warnings.map((w, i) => (
+        <p key={i} className="text-amber-400/90">⚠ {w}</p>
+      ))}
+    </div>
+  );
+}
+
 export default function AutofillPanel({
+  tableId,
   params,
   onChange,
   tableType,
@@ -94,6 +126,7 @@ export default function AutofillPanel({
   busy,
   onAutofill,
 }: {
+  tableId: number;
   params: GenerationParams;
   onChange: (params: GenerationParams) => void;
   tableType: TableType;
@@ -106,15 +139,18 @@ export default function AutofillPanel({
   const patch = (change: GenerationParams) => onChange({ ...params, ...change });
   const same = (values: string[]): [string, string][] => values.map((v) => [v, v]);
 
-  const chips: [ListKey, string, [string, string][]][] = [
-    ["anchor_types", "Тема региона (около 40% боевых слотов)", same(filters?.creature_types ?? [])],
-    ["creature_types", "Только эти типы существ", same(filters?.creature_types ?? [])],
-    ["sources", "Источники", same(filters?.sources ?? [])],
-    ["damage_tags", "Наносят урон", DAMAGE_TAGS],
-    ["misc_tags", "Тактика", MISC_TAGS],
-    ["alignments", "Только мировоззрения (любое из)", ALIGNMENTS],
-    ["exclude_alignments", "Исключить мировоззрения", ALIGNMENTS],
-  ];
+  const chip = (key: ListKey, label: string, options: [string, string][]) => (
+    <Chips
+      key={key}
+      label={label}
+      options={options}
+      selected={params[key] ?? []}
+      onChange={(value) => patch({ [key]: value.length ? value : null })}
+    />
+  );
+  const ext = (field: Parameters<typeof ExtChips>[0]["field"]) => (
+    <ExtChips key={field} field={field} values={params} filters={filters} onChange={patch} />
+  );
   const flags: [keyof GenerationParams, string][] = [
     ["include_any", "Включать биом any"],
     ["include_adjacent", "Смежные биомы"],
@@ -124,6 +160,19 @@ export default function AutofillPanel({
     ["allow_horde", "Разрешить орды"],
     ["use_dice_counts", "Количество кубиками"],
   ];
+  const miscOptions = extOptions("misc_tags", filters);
+
+  // Параметры совпадают с теми, что уйдут в автозаполнение
+  const effective: GenerationParams = {
+    ...params,
+    environment: params.environment ?? null,
+    difficulty: tableType === "single" ? (params.difficulty ?? "moderate") : null,
+  };
+  const basicCount =
+    countSelected(params, ["anchor_types", "creature_types", "sizes", "sources", "alignments", "exclude_alignments"]) +
+    (params.environment ? 1 : 0) +
+    (params.hexcrawl_danger !== DEFAULT_PARAMS.hexcrawl_danger ? 1 : 0) +
+    flags.filter(([key]) => Boolean(params[key]) !== Boolean(DEFAULT_PARAMS[key])).length;
 
   return (
     <div className={`${CARD} space-y-3`}>
@@ -132,82 +181,123 @@ export default function AutofillPanel({
           {open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
           Параметры генерации
         </button>
-        <button type="button" onClick={onAutofill} disabled={busy} className={BTN_PRIMARY}>
-          <Wand2 className="w-4 h-4" /> Автозаполнить таблицу
-        </button>
+        <div className="flex flex-wrap items-center gap-3">
+          <PoolCounter tableId={tableId} params={effective} />
+          <button type="button" onClick={onAutofill} disabled={busy} className={BTN_PRIMARY}>
+            <Wand2 className="w-4 h-4" /> Автозаполнить таблицу
+          </button>
+        </div>
       </div>
 
       {open && (
         <div className="space-y-3 border-t border-zinc-800 pt-3">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-zinc-400">
-            <label className="space-y-1">
-              <span>Биом</span>
-              <select
-                value={params.environment ?? ""}
-                onChange={(e) => patch({ environment: e.target.value || null })}
-                className={INPUT}
-              >
-                <option value="">
-                  Как у таблицы ({tableEnvironment ? biomeLabel(tableEnvironment) : "любой"})
-                </option>
-                {biomeOptions(filters).map((b) => (
-                  <option key={b} value={b}>{biomeLabel(b)}</option>
-                ))}
-              </select>
-            </label>
-            {tableType === "hexcrawl_2d6" && (
+          <Accordion title="Базовые" count={basicCount} defaultOpen>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-zinc-400">
               <label className="space-y-1">
-                <span>Опасность гекскроула</span>
+                <span>Биом</span>
                 <select
-                  value={params.hexcrawl_danger}
-                  onChange={(e) =>
-                    patch({ hexcrawl_danger: e.target.value as "normal" | "dangerous" })
-                  }
+                  value={params.environment ?? ""}
+                  onChange={(e) => patch({ environment: e.target.value || null })}
                   className={INPUT}
                 >
-                  <option value="normal">Обычная (5–10 пусто)</option>
-                  <option value="dangerous">Опасная (6–9 пусто)</option>
-                </select>
-              </label>
-            )}
-            {tableType === "single" && (
-              <label className="space-y-1">
-                <span>Сложность сцены</span>
-                <select
-                  value={params.difficulty ?? "moderate"}
-                  onChange={(e) => patch({ difficulty: e.target.value as Difficulty })}
-                  className={INPUT}
-                >
-                  {(["low", "moderate", "high"] as const).map((d) => (
-                    <option key={d} value={d}>{DIFFICULTY_LABELS[d]}</option>
+                  <option value="">
+                    Как у таблицы ({tableEnvironment ? biomeLabel(tableEnvironment) : "любой"})
+                  </option>
+                  {biomeOptions(filters).map((b) => (
+                    <option key={b} value={b}>{biomeLabel(b)}</option>
                   ))}
                 </select>
               </label>
-            )}
-          </div>
+              {tableType === "hexcrawl_2d6" && (
+                <label className="space-y-1">
+                  <span>Опасность гекскроула</span>
+                  <select
+                    value={params.hexcrawl_danger}
+                    onChange={(e) =>
+                      patch({ hexcrawl_danger: e.target.value as "normal" | "dangerous" })
+                    }
+                    className={INPUT}
+                  >
+                    <option value="normal">Обычная (5–10 пусто)</option>
+                    <option value="dangerous">Опасная (6–9 пусто)</option>
+                  </select>
+                </label>
+              )}
+              {tableType === "single" && (
+                <label className="space-y-1">
+                  <span>Сложность сцены</span>
+                  <select
+                    value={params.difficulty ?? "moderate"}
+                    onChange={(e) => patch({ difficulty: e.target.value as Difficulty })}
+                    className={INPUT}
+                  >
+                    {(["low", "moderate", "high"] as const).map((d) => (
+                      <option key={d} value={d}>{DIFFICULTY_LABELS[d]}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-x-4 gap-y-2">
+              {flags.map(([key, label]) => (
+                <Checkbox
+                  key={key}
+                  label={label}
+                  checked={Boolean(params[key])}
+                  onChange={(value) => patch({ [key]: value })}
+                />
+              ))}
+            </div>
+            {chip("anchor_types", "Тема региона (около 40% боевых слотов)", same(filters?.creature_types ?? []))}
+            {chip("creature_types", "Только эти типы существ", same(filters?.creature_types ?? []))}
+            {ext("sizes")}
+            {chip("sources", "Источники", same(filters?.sources ?? []))}
+            {chip("alignments", "Только мировоззрения (любое из)", ALIGNMENTS)}
+            {chip("exclude_alignments", "Исключить мировоззрения", ALIGNMENTS)}
+          </Accordion>
 
-          <div className="flex flex-wrap gap-x-4 gap-y-2">
-            {flags.map(([key, label]) => (
-              <Checkbox
-                key={key}
-                label={label}
-                checked={Boolean(params[key])}
-                onChange={(value) => patch({ [key]: value })}
-              />
-            ))}
-          </div>
-
-          {chips.map(([key, label, options]) => (
+          <Accordion title="Бой и контроль" count={countSelected(params, COMBAT_KEYS)}>
+            {chip("damage_tags", "Наносят урон", DAMAGE_TAGS)}
+            {ext("conditions")}
+            {ext("saves")}
+            {ext("action_tags")}
+            {ext("trait_tags")}
             <Chips
-              key={key}
-              label={label}
-              options={options}
-              selected={params[key] ?? []}
-              onChange={(value) => patch({ [key]: value.length ? value : null })}
+              label="Расширенная тактика"
+              options={miscOptions.length ? miscOptions : MISC_FALLBACK}
+              selected={params.misc_tags ?? []}
+              onChange={(v) => patch({ misc_tags: v.length ? v : null })}
             />
-          ))}
+          </Accordion>
 
-          <button type="button" onClick={() => onChange(DEFAULT_PARAMS)} className={BTN}>
+          <Accordion title="Чувства, мобильность и защита" count={countSelected(params, SENSE_KEYS)}>
+            {ext("sense_tags")}
+            {ext("movement_tags")}
+            {ext("damage_immunities")}
+            {ext("damage_resistances")}
+            <div className="space-y-2">
+              <p className="text-xs text-zinc-400">Особенности статблока</p>
+              {(Object.keys(EXT_BOOL_LABELS) as (keyof typeof EXT_BOOL_LABELS)[]).map((key) => (
+                <TriState
+                  key={key}
+                  label={EXT_BOOL_LABELS[key]}
+                  value={params[key]}
+                  onChange={(value) => patch({ [key]: value })}
+                />
+              ))}
+            </div>
+          </Accordion>
+
+          <Accordion title="Фракции и добыча" count={countSelected(params, FACTION_KEYS)}>
+            {ext("creature_tags")}
+            {ext("treasure")}
+          </Accordion>
+
+          <button
+            type="button"
+            onClick={() => onChange({ ...DEFAULT_PARAMS, ...clearExtended() })}
+            className={BTN}
+          >
             Сбросить параметры
           </button>
         </div>

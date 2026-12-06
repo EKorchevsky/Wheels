@@ -30,15 +30,26 @@ const isObj = (value: unknown): value is Obj =>
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const signed = (value: number) => (value >= 0 ? `+${value}` : `${value}`);
 
-/** Списки сопротивлений и т.п.: строки или вложенные объекты с примечаниями. */
+/** Убирает разметку 5e.tools: {@spell fireball|phb} → fireball */
+const stripTags = (text: string) =>
+  text.replace(/\{@\w+ ([^}|]*)[^}]*\}/g, "$1");
+
+/**
+ * Сопротивления/иммунитеты: строки, объекты 2024 и 2014
+ * ({resist|immune|conditionImmune: [...], note, preNote} или {special}) — вложенно.
+ */
 function defenses(value: unknown): string {
   return list(value)
     .map((item) => {
-      if (!isObj(item)) return String(item);
-      if (typeof item.special === "string") return item.special;
+      if (typeof item === "string" || typeof item === "number") return stripTags(String(item));
+      if (!isObj(item)) return "";
+      if (typeof item.special === "string") return stripTags(item.special);
       const nested = Object.values(item).find(Array.isArray);
-      return [item.preNote, defenses(nested), item.note].filter(Boolean).join(" ");
+      return [item.preNote, defenses(nested), item.note]
+        .filter((part): part is string => typeof part === "string" && part !== "")
+        .join(" ");
     })
+    .filter(Boolean)
     .join(", ");
 }
 
@@ -118,7 +129,7 @@ function Spellcasting({ block }: { block: Obj }) {
   const hidden = list(block.hidden);
   const spells = (value: unknown) =>
     list(value)
-      .map((spell) => (isObj(spell) ? String(spell.entry ?? "") : String(spell)))
+      .map((spell) => stripTags(isObj(spell) ? String(spell.entry ?? "") : String(spell)))
       .join(", ");
 
   const rows: [string, string][] = [];
@@ -135,8 +146,13 @@ function Spellcasting({ block }: { block: Obj }) {
     }
   }
   if (isObj(block.spells) && !hidden.includes("spells")) {
-    for (const [level, value] of Object.entries(block.spells)) {
-      if (isObj(value)) rows.push([`Круг ${level}`, spells(value.spells)]);
+    // Формат 2014: "0" — заговоры, "1".."9" — ячейки (slots) и список заклинаний
+    const levels = Object.entries(block.spells).sort(([a], [b]) => Number(a) - Number(b));
+    for (const [level, value] of levels) {
+      if (!isObj(value)) continue;
+      const slots = typeof value.slots === "number" ? ` (ячеек: ${value.slots})` : "";
+      const label = level === "0" ? "Заговоры" : `${level} круг${slots}`;
+      rows.push([label, spells(value.spells)]);
     }
   }
 

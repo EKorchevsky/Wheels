@@ -1,12 +1,20 @@
 "use client";
 
 import React, { useState } from "react";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { Upload } from "lucide-react";
 import { importMonsters } from "@/lib/encounterApi";
-import { ImportResult, MonsterQuery } from "@/types/encounters";
+import { ExtendedFilters, ImportResult, MonsterQuery } from "@/types/encounters";
 import StatblockModal from "./StatblockModal";
 import {
   biomeLabel,
+  clearExtended,
+  countSelected,
+  EXT_BOOL_KEYS,
+  EXT_BOOL_LABELS,
+  EXT_LIST_KEYS,
+  ExtChips,
+  TriState,
   BTN,
   BTN_PRIMARY,
   CARD,
@@ -107,15 +115,19 @@ export default function BestiaryTab({
 }) {
   const [query, setQuery] = useState<MonsterQuery>({});
   const [openId, setOpenId] = useState<number | null>(null);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
   const filters = useMonsterFilters(version);
   const { items, total, loading, error, hasMore, loadingMore, loadMore } = useMonsterSearch(
     query,
     version,
   );
 
+  // Любое изменение фильтров меняет ключ запроса: useMonsterSearch начинает с offset = 0
+  // и отбрасывает ответы по прежнему запросу
   function patch(change: MonsterQuery) {
     setQuery((prev) => ({ ...prev, ...change }));
   }
+  const advancedCount = countSelected(query as ExtendedFilters, [...EXT_LIST_KEYS, ...EXT_BOOL_KEYS]);
 
   const selects: [keyof MonsterQuery, string, string[], (v: string) => string][] = [
     ["creature_type", "Любой тип", filters?.creature_types ?? [], (v) => v],
@@ -186,10 +198,39 @@ export default function BestiaryTab({
               onChange={(value) => patch({ [key]: value || undefined })}
             />
           ))}
+          <button
+            type="button"
+            onClick={() => setAdvancedOpen(!advancedOpen)}
+            aria-expanded={advancedOpen}
+            className={BTN}
+          >
+            {advancedOpen ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+            Расширенные фильтры{advancedCount > 0 && ` (${advancedCount})`}
+          </button>
           <button type="button" onClick={() => setQuery({})} className={`${BTN} ml-auto`}>
             Сбросить фильтры
           </button>
         </div>
+        {advancedOpen && (
+          <div className="space-y-3 border-t border-zinc-800 pt-3">
+            {EXT_LIST_KEYS.map((field) => (
+              <ExtChips key={field} field={field} values={query} filters={filters} onChange={patch} />
+            ))}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {EXT_BOOL_KEYS.map((key) => (
+                <TriState
+                  key={key}
+                  label={EXT_BOOL_LABELS[key]}
+                  value={query[key]}
+                  onChange={(value) => patch({ [key]: value })}
+                />
+              ))}
+            </div>
+            <button type="button" onClick={() => patch(clearExtended())} className={BTN}>
+              Сбросить расширенные
+            </button>
+          </div>
+        )}
       </div>
 
       {error && <ErrorBox message={error} />}

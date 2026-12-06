@@ -376,6 +376,7 @@ function TableWorkspace({
       </div>
 
       <AutofillPanel
+        tableId={tableId}
         params={params}
         onChange={setParams}
         tableType={table.table_type}

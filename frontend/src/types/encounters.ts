@@ -49,10 +49,42 @@ export interface MonsterFilters {
   creature_types: string[];
   environments: string[];
   tags: string[];
+  sizes: string[];
+  creature_tags: string[];
+  conditions: string[];
+  saves: string[];
+  action_tags: string[];
+  trait_tags: string[];
+  misc_tags: string[];
+  sense_tags: string[];
+  movement_tags: string[];
+  damage_immunities: string[];
+  damage_resistances: string[];
+  treasure: string[];
+}
+
+/** Расширенные фильтры: внутри группы — ИЛИ, между группами — И */
+export interface ExtendedFilters {
+  sizes?: string[] | null;
+  creature_tags?: string[] | null;
+  conditions?: string[] | null;
+  saves?: string[] | null;
+  action_tags?: string[] | null;
+  trait_tags?: string[] | null;
+  misc_tags?: string[] | null;
+  sense_tags?: string[] | null;
+  movement_tags?: string[] | null;
+  damage_immunities?: string[] | null;
+  damage_resistances?: string[] | null;
+  treasure?: string[] | null;
+  has_lair?: boolean | null;
+  has_bonus_action?: boolean | null;
+  has_reaction?: boolean | null;
+  has_telepathy?: boolean | null;
 }
 
 /** Query-параметры GET /monsters/ */
-export interface MonsterQuery {
+export interface MonsterQuery extends ExtendedFilters {
   limit?: number;
   offset?: number;
   search?: string;
@@ -184,7 +216,7 @@ export interface TableOut extends TableSummary {
   warnings: string[];
 }
 
-export interface GenerationParams {
+export interface GenerationParams extends ExtendedFilters {
   environment?: string | null;
   include_any?: boolean;
   include_adjacent?: boolean;
@@ -206,6 +238,15 @@ export interface GenerationParams {
 
 export interface AutofillResult {
   table: TableOut;
+  warnings: string[];
+}
+
+export interface PoolPreviewResponse {
+  total: number;
+  native_count: number;
+  any_count: number;
+  adjacent_count: number;
+  by_difficulty: Record<Difficulty, number>;
   warnings: string[];
 }
 

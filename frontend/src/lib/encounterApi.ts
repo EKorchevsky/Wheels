@@ -14,6 +14,7 @@ import {
   MonsterFull,
   MonsterPage,
   MonsterQuery,
+  PoolPreviewResponse,
   RerollResult,
   RollParams,
   RollResult,
@@ -48,7 +49,10 @@ export function importMonsters(payload: unknown): Promise<ImportResult> {
 export function fetchMonsters(params: MonsterQuery): Promise<MonsterPage> {
   const query = new URLSearchParams();
   for (const [key, value] of Object.entries(params)) {
-    if (value !== undefined && value !== "") query.set(key, String(value));
+    if (value === undefined || value === null || value === "") continue;
+    // Массивы — повторяющиеся параметры (?sizes=L&sizes=H), как ждёт FastAPI
+    if (Array.isArray(value)) value.forEach((v) => query.append(key, String(v)));
+    else query.set(key, String(value));
   }
   return get(`/monsters/?${query.toString()}`, "Ошибка загрузки бестиария");
 }
@@ -113,6 +117,13 @@ export function deleteEntryMonster(linkId: number): Promise<EntryOut> {
 
 export function autofillTable(tableId: number, params: GenerationParams): Promise<AutofillResult> {
   return send("POST", `/encounters/tables/${tableId}/autofill`, params, "Ошибка автозаполнения");
+}
+
+export function fetchPoolPreview(
+  tableId: number,
+  params: GenerationParams,
+): Promise<PoolPreviewResponse> {
+  return send("POST", `/encounters/tables/${tableId}/pool-preview`, params, "Ошибка подсчёта пула");
 }
 
 export function rerollEntry(entryId: number, params: GenerationParams): Promise<RerollResult> {
