@@ -33,16 +33,16 @@ Wheels/
 
 ## Переменные окружения
 
-Скопируйте `.env.example` в `.env` и при необходимости измените значения:
+Скопируйте `.env.example` в `.env` и замените `change_me` на свой пароль PostgreSQL (в `POSTGRES_PASSWORD` и `DATABASE_URL`):
 
 | Переменная | По умолчанию | Назначение |
 | --- | --- | --- |
-| `DATABASE_URL` | `postgresql://postgres:postgres@localhost:5432/dnd_shop` | Строка подключения SQLAlchemy к PostgreSQL |
+| `DATABASE_URL` | `postgresql+psycopg://postgres:postgres@localhost:5432/dnd_shop` | Строка подключения SQLAlchemy к PostgreSQL |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Разрешённые origin через запятую |
 | `BACKEND_URL` | `http://127.0.0.1:8000` | Адрес backend, куда `/api/*` проксирует запросы в runtime |
 | `ALLOWED_DEV_ORIGINS` | `localhost,127.0.0.1` | Дополнительные dev-хосты для Next.js |
 
-> При запуске в Docker обратите внимание на `DATABASE_URL` (хост контейнера БД вместо `localhost`) и `BACKEND_URL` (например, `http://backend:8000`). Для `HEALTHCHECK` в backend доступен эндпоинт `GET /health`.
+> При запуске в Docker обратите внимание на `DATABASE_URL` (хост контейнера БД вместо `localhost`) и `BACKEND_URL` (например, `http://backend:8000`). Внутри контейнера backend должен слушать `0.0.0.0`, но порт `8000` не публикуйте наружу без авторизации. Для `HEALTHCHECK` в backend доступен эндпоинт `GET /health`.
 
 ## Локальный запуск (без Docker)
 
@@ -57,8 +57,10 @@ python -m venv .venv
 # Linux/macOS: source .venv/bin/activate
 # Windows:     .venv\Scripts\activate
 pip install -r backend/requirements.txt
-uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+uvicorn backend.main:app --host 127.0.0.1 --port 8000 --reload
 ```
+
+> **Внимание:** в API нет авторизации. Не привязывайте backend к `0.0.0.0` и не открывайте его в сеть без авторизации перед ним (например, на reverse proxy): любой, кто до него дотянется, сможет удалять лавки и каталог.
 
 Документация Swagger будет доступна на `http://localhost:8000/docs`.
 

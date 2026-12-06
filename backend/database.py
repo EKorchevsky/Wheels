@@ -12,7 +12,7 @@ except ImportError:
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
-    "postgresql://postgres:postgres@localhost:5432/dnd_shop",
+    "postgresql+psycopg://postgres:postgres@localhost:5432/dnd_shop",
 )
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)

@@ -27,16 +27,31 @@ ITEM_TAXONOMY: Dict[str, List[str]] = {
 
 ALLOWED_RARITIES = ["Обычный", "Необычный", "Редкий", "Очень редкий", "Легендарный"]
 
+# Верхние границы подобраны так, чтобы расчёты цен (наценка, разброс каравана,
+# пересчёт при смене множителя) не переполняли INTEGER в PostgreSQL.
+MAX_PRICE = 1_000_000
+MAX_PRICE_MULTIPLIER = 100.0
+MAX_QUANTITY = 10_000
+MAX_DELIVERY_DAYS = 3650
+
 
 class ItemCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1)
     source_url: Optional[str] = None
     category: str
     sub_category: Optional[str] = None
     rarity: str = "Обычный"
     is_consumable: bool = False
-    base_price: int = Field(default=50, ge=1)
+    base_price: int = Field(default=50, ge=1, le=MAX_PRICE)
     is_template: bool = False
+
+    @field_validator("name", "source_url")
+    @classmethod
+    def reject_nul(cls, v: Optional[str]) -> Optional[str]:
+        # PostgreSQL не хранит символ NUL в строках
+        if v is not None and "\x00" in v:
+            raise ValueError("Недопустимый символ NUL в строке")
+        return v
 
     @field_validator("category")
     @classmethod
@@ -87,7 +102,7 @@ class ItemUpdatePayload(BaseModel):
     category: Optional[str] = None
     sub_category: Optional[str] = None
     rarity: Optional[str] = None
-    base_price: Optional[int] = Field(default=None, ge=1)
+    base_price: Optional[int] = Field(default=None, ge=1, le=MAX_PRICE)
     is_consumable: Optional[bool] = None
     is_template: Optional[bool] = None
 
@@ -110,13 +125,22 @@ class ItemUpdatePayload(BaseModel):
         return v
 
 
+def merge_item_update(current: object, payload: ItemUpdatePayload) -> ItemCreate:
+    """Накладывает PATCH на текущий предмет и проверяет результат правилами создания."""
+    data = {field: getattr(current, field) for field in ItemCreate.model_fields}
+    data.update(payload.model_dump(exclude_unset=True))
+    return ItemCreate.model_validate(data)
+
+
 class ShopCreate(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     name: str
     city: str
     total_slots: int = Field(default=12, ge=1, le=100)
-    price_multiplier: float = Field(default=1.0, ge=0.1)
+    price_multiplier: float = Field(
+        default=1.0, ge=0.1, le=MAX_PRICE_MULTIPLIER, allow_inf_nan=False
+    )
     start_date: Optional[date] = None
     supply_interval_days: int = Field(default=7, ge=1, le=365)
     consumable_ratio: int = Field(default=30, ge=0, le=100)
@@ -125,18 +149,18 @@ class ShopCreate(BaseModel):
 
 
 class ShopUpdatePrice(BaseModel):
-    price_multiplier: float = Field(ge=0.1)
+    price_multiplier: float = Field(ge=0.1, le=MAX_PRICE_MULTIPLIER, allow_inf_nan=False)
 
 
 class InventoryUpdate(BaseModel):
-    quantity: Optional[int] = Field(default=None, ge=0)
-    price: Optional[int] = Field(default=None, ge=0)
+    quantity: Optional[int] = Field(default=None, ge=0, le=MAX_QUANTITY)
+    price: Optional[int] = Field(default=None, ge=0, le=MAX_PRICE)
 
 
 class AddShopItemPayload(BaseModel):
     item_id: int
-    quantity: int = Field(default=1, ge=1)
-    custom_price: Optional[int] = Field(default=None, ge=0)
+    quantity: int = Field(default=1, ge=1, le=MAX_QUANTITY)
+    custom_price: Optional[int] = Field(default=None, ge=0, le=MAX_PRICE)
     custom_name: Optional[str] = None
     custom_sub_category: Optional[str] = None
 
@@ -144,8 +168,8 @@ class AddShopItemPayload(BaseModel):
 class CreateOrderPayload(BaseModel):
     item_id: int
     customer_name: str = "Партия"
-    days_to_deliver: int = Field(default=7, ge=1)
-    custom_price: Optional[int] = Field(default=None, ge=0)
+    days_to_deliver: int = Field(default=7, ge=1, le=MAX_DELIVERY_DAYS)
+    custom_price: Optional[int] = Field(default=None, ge=0, le=MAX_PRICE)
 
 
 class ToggleBlacklistPayload(BaseModel):

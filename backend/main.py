@@ -4,8 +4,11 @@ from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from typing import List, Optional
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
@@ -23,6 +26,9 @@ SORTABLE_ITEM_COLUMNS = {
     "rarity": models.Item.rarity,
     "base_price": models.Item.base_price,
 }
+
+MAX_IMPORT_BYTES = 5 * 1024 * 1024
+MAX_IMPORT_ERRORS = 20
 
 
 @asynccontextmanager
@@ -49,6 +55,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def validation_details(errors) -> list:
+    # Без "input" и "ctx": значения вроде Infinity/NaN не сериализуются в JSON
+    return [{key: err[key] for key in ("type", "loc", "msg")} for err in errors]
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_handler(_request: Request, exc: RequestValidationError):
+    return JSONResponse(status_code=422, content={"detail": validation_details(exc.errors())})
 
 
 # -------------------------------------------------------------------------
@@ -138,9 +154,16 @@ def update_catalog_item(
     if not item:
         raise HTTPException(status_code=404, detail="Предмет не найден")
 
-    update_data = payload.model_dump(exclude_unset=True)
-    for field, val in update_data.items():
-        setattr(item, field, val)
+    try:
+        merged = schemas.merge_item_update(item, payload)
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=validation_details(exc.errors()))
+
+    # Пишем только присланные поля, в нормализованном виде
+    for field in payload.model_fields_set:
+        setattr(item, field, getattr(merged, field))
+    # Валидатор мог обнулить или переформатировать подтип
+    item.sub_category = merged.sub_category
 
     db.commit()
     db.refresh(item)
@@ -186,8 +209,13 @@ def export_items_json(db: Session = Depends(get_db)):
 
 
 @app.post("/items/import/json", tags=["Items"])
-async def import_items_json(file: UploadFile = File(...), db: Session = Depends(get_db)):
-    content = await file.read()
+def import_items_json(file: UploadFile = File(...), db: Session = Depends(get_db)):
+    content = file.file.read(MAX_IMPORT_BYTES + 1)
+    if len(content) > MAX_IMPORT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Файл больше {MAX_IMPORT_BYTES // (1024 * 1024)} МБ",
+        )
     try:
         data = json.loads(content)
     except Exception as exc:
@@ -199,35 +227,31 @@ async def import_items_json(file: UploadFile = File(...), db: Session = Depends(
     existing_names = {name for (name,) in db.query(models.Item.name).all()}
     created_count = 0
     skipped_count = 0
+    errors: List[str] = []
 
-    for raw in data:
-        if not isinstance(raw, dict):
+    for index, raw in enumerate(data, start=1):
+        try:
+            item_data = schemas.ItemCreate.model_validate(raw)
+        except ValidationError as exc:
             skipped_count += 1
+            if len(errors) < MAX_IMPORT_ERRORS:
+                first = exc.errors()[0]
+                field = ".".join(str(part) for part in first["loc"]) or "запись"
+                errors.append(f"#{index}: {field}: {first['msg']}")
             continue
 
-        name = raw.get("name")
-        category = raw.get("category")
-        if not name or not category or name in existing_names:
+        if item_data.name in existing_names:
             skipped_count += 1
+            if len(errors) < MAX_IMPORT_ERRORS:
+                errors.append(f"#{index}: дубликат по названию")
             continue
 
-        db.add(
-            models.Item(
-                name=name,
-                category=category,
-                sub_category=raw.get("sub_category"),
-                rarity=raw.get("rarity", "Обычный"),
-                is_consumable=bool(raw.get("is_consumable", False)),
-                base_price=int(raw.get("base_price", 50)),
-                is_template=bool(raw.get("is_template", False)),
-                source_url=raw.get("source_url"),
-            )
-        )
-        existing_names.add(name)
+        db.add(models.Item(**item_data.model_dump()))
+        existing_names.add(item_data.name)
         created_count += 1
 
     db.commit()
-    return {"created": created_count, "skipped": skipped_count}
+    return {"created": created_count, "skipped": skipped_count, "errors": errors}
 
 
 # -------------------------------------------------------------------------
