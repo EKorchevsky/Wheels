@@ -16,13 +16,15 @@ import {
   Plus,
   PlusCircle,
   Scroll,
+  Settings,
   ShieldAlert,
   ShoppingBag,
   Trash2,
   X,
 } from "lucide-react";
 import FilterChip, { applyChipState, chipState } from "@/components/FilterChip";
-import { CatalogItem, Shop, ShopShort, SpecialOrder } from "@/types";
+import TransferButtons from "@/components/TransferButtons";
+import { CatalogItem, Shop, ShopSettings, ShopShort, SpecialOrder } from "@/types";
 import {
   addItemToShop,
   cancelSpecialOrder,
@@ -40,13 +42,16 @@ import {
   toggleShopBlacklist,
   updateInventoryItem,
   updatePriceMultiplier,
+  updateShopSettings,
 } from "@/lib/api";
 import CatalogResults from "@/components/CatalogResults";
+import ShopSettingsModal from "@/components/ShopSettingsModal";
 
 const DEFAULT_CATEGORIES = [
   "Оружие",
   "Броня",
   "Щит",
+  "Боеприпасы",
   "Зелья",
   "Свитки",
   "Чудесные предметы",
@@ -87,8 +92,8 @@ export default function ShopPage() {
   const [catalogSearch, setCatalogSearch] = useState("");
   const [addQty, setAddQty] = useState(1);
 
-  // Модалка чёрного списка
-  const [showBlacklistModal, setShowBlacklistModal] = useState(false);
+  // Единая форма лавки: создание или редактирование
+  const [shopForm, setShopForm] = useState<"create" | "edit" | null>(null);
 
   // Спецзаказы
   const [ordersState, setOrdersState] = useState<{ shopId: number; list: SpecialOrder[] } | null>(null);
@@ -97,16 +102,6 @@ export default function ShopPage() {
   const [orderSearch, setOrderSearch] = useState("");
   const [orderCustomer, setOrderCustomer] = useState("Партия");
   const [orderDays, setOrderDays] = useState(7);
-
-  // Модалка создания лавки
-  const [showCreateModal, setShowCreateModal] = useState<boolean>(false);
-  const [newShopName, setNewShopName] = useState("");
-  const [newShopCity, setNewShopCity] = useState("Глубоководье");
-  const [newShopSlots, setNewShopSlots] = useState(12);
-  const [supplyIntervalDays, setSupplyIntervalDays] = useState(7);
-  const [consumablesPercent, setConsumablesPercent] = useState(30);
-  const [baseMultiplier, setBaseMultiplier] = useState(1.0);
-  const [selectedAllowedCats, setSelectedAllowedCats] = useState<string[]>(DEFAULT_CATEGORIES);
 
   useLayoutEffect(() => {
     shopIdRef.current = shopId;
@@ -154,7 +149,6 @@ export default function ShopPage() {
       .then((tax) => {
         if (cancelled || tax.categories.length === 0) return;
         setAvailableCategories(tax.categories);
-        setSelectedAllowedCats(tax.categories);
       })
       .catch(() => {
         // Используем список категорий по умолчанию
@@ -190,12 +184,6 @@ export default function ShopPage() {
       cancelled = true;
     };
   }, [shopId, applyShop]);
-
-  function toggleCategory(cat: string) {
-    setSelectedAllowedCats((prev) =>
-      prev.includes(cat) ? prev.filter((c) => c !== cat) : [...prev, cat],
-    );
-  }
 
   const orders = ordersState && ordersState.shopId === shopId ? ordersState.list : [];
   const isShopReady = shop !== null && shop.id === shopId;
@@ -389,33 +377,22 @@ export default function ShopPage() {
     });
   }
 
-  async function handleCreateShopSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (selectedAllowedCats.length === 0) {
-      alert("Выберите хотя бы одну разрешенную категорию товаров!");
+  async function handleSaveShop(settings: ShopSettings) {
+    const onError = (message: string) => alert(`Ошибка сохранения лавки:\n${message}`);
+    if (shopForm === "edit") {
+      await runShopAction(async (current) => {
+        applyShop(await updateShopSettings(current.id, settings));
+        setShopForm(null);
+        await loadShopsList();
+      }, onError);
       return;
     }
-
-    await runAction(
-      async () => {
-        const created = await createShop({
-          name: newShopName,
-          city: newShopCity,
-          allowed_categories: selectedAllowedCats,
-          total_slots: Number(newShopSlots),
-          consumable_ratio: Number(consumablesPercent),
-          price_multiplier: Number(baseMultiplier),
-          supply_interval_days: Number(supplyIntervalDays),
-        });
-
-        setShowCreateModal(false);
-        setNewShopName("");
-        setBaseMultiplier(1.0);
-        await loadShopsList();
-        selectShop(created.id);
-      },
-      (message) => alert(`Ошибка создания лавки:\n${message}`),
-    );
+    await runAction(async () => {
+      const created = await createShop(settings);
+      setShopForm(null);
+      await loadShopsList();
+      selectShop(created.id);
+    }, onError);
   }
 
   const categories = Array.from(
@@ -427,7 +404,6 @@ export default function ShopPage() {
     .sort((a, b) => a.inventory_id - b.inventory_id);
 
   const pendingOrdersCount = orders.filter((o) => o.status === "pending").length;
-  const blacklistedCount = shop?.blacklisted_items?.length || 0;
 
   return (
     <main className="p-8 max-w-7xl mx-auto space-y-8 font-sans">
@@ -453,7 +429,7 @@ export default function ShopPage() {
 
           <button
             type="button"
-            onClick={() => setShowCreateModal(true)}
+            onClick={() => setShopForm("create")}
             className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 p-2.5 rounded-xl transition flex items-center gap-2 text-sm font-medium cursor-pointer"
             title="Создать новую лавку"
           >
@@ -472,6 +448,7 @@ export default function ShopPage() {
               <Trash2 className="w-5 h-5" />
             </button>
           )}
+          <TransferButtons kind="shops" onImported={() => void loadShopsList()} />
         </div>
 
         {/* Навигация по дням */}
@@ -549,12 +526,12 @@ export default function ShopPage() {
               </button>
               <button
                 type="button"
-                onClick={() => setShowBlacklistModal(true)}
+                onClick={() => setShopForm("edit")}
                 disabled={locked}
-                className="bg-red-950/40 hover:bg-red-900/50 text-red-300 border border-red-800/60 px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40"
+                className="bg-zinc-800 hover:bg-zinc-700 text-zinc-200 px-3 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition cursor-pointer disabled:opacity-40"
               >
-                <Ban className="w-3.5 h-3.5 text-red-400" />
-                Чёрный список ({blacklistedCount})
+                <Settings className="w-3.5 h-3.5 text-zinc-400" />
+                Настройки
               </button>
             </div>
 
@@ -662,6 +639,7 @@ export default function ShopPage() {
                   <div className="text-xs text-zinc-400 mt-1 flex gap-2">
                     <span>{item.category}</span>
                     {item.sub_category && <span>• {item.sub_category}</span>}
+                    {item.is_base_shelf && <span className="text-sky-400">• Базовая полка</span>}
                   </div>
                 </div>
 
@@ -693,6 +671,7 @@ export default function ShopPage() {
                     <button
                       type="button"
                       onClick={() => handleDeleteItem(item.inventory_id)}
+                      hidden={item.is_base_shelf}
                       disabled={locked}
                       className="text-zinc-500 hover:text-red-400 transition p-1 cursor-pointer disabled:opacity-40"
                       title="Удалить с полки"
@@ -737,152 +716,6 @@ export default function ShopPage() {
           </div>
         </aside>
       </div>
-
-      {/* Модальное окно создания лавки */}
-      {showCreateModal && (
-        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 z-50 overflow-y-auto">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-lg p-6 space-y-5 my-8">
-            <div className="flex justify-between items-center border-b border-zinc-800 pb-3">
-              <div>
-                <h3 className="text-lg font-semibold text-white">Создание новой лавки</h3>
-                <p className="text-xs text-zinc-400">
-                  Настройка процедурной генерации и поставок
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowCreateModal(false)}
-                className="text-zinc-500 hover:text-zinc-300 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCreateShopSubmit} className="space-y-4 text-xs">
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-zinc-400 mb-1">Название лавки</label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Клинок и Свиток"
-                    value={newShopName}
-                    onChange={(e) => setNewShopName(e.target.value)}
-                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 outline-none focus:border-zinc-600"
-                  />
-                </div>
-                <div>
-                  <label className="block text-zinc-400 mb-1">Город / Локация</label>
-                  <input
-                    type="text"
-                    required
-                    value={newShopCity}
-                    onChange={(e) => setNewShopCity(e.target.value)}
-                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 outline-none focus:border-zinc-600"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-zinc-400 mb-1.5">Ассортимент лавки (категории)</label>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                  {availableCategories.map((cat) => {
-                    const active = selectedAllowedCats.includes(cat);
-                    return (
-                      <button
-                        type="button"
-                        key={cat}
-                        onClick={() => toggleCategory(cat)}
-                        className={`px-2.5 py-1.5 rounded-lg border text-left transition flex items-center justify-between cursor-pointer ${
-                          active
-                            ? "bg-zinc-800 border-zinc-600 text-white font-medium"
-                            : "bg-zinc-950 border-zinc-800 text-zinc-500 hover:border-zinc-700"
-                        }`}
-                      >
-                        <span>{cat}</span>
-                        <span className="text-[10px] opacity-60">{active ? "✓" : ""}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3 pt-1">
-                <div>
-                  <label className="block text-zinc-400 mb-1">Всего полок (слотов)</label>
-                  <input
-                    type="number"
-                    min="2"
-                    max="40"
-                    required
-                    value={newShopSlots}
-                    onChange={(e) => setNewShopSlots(Number(e.target.value))}
-                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-zinc-400 mb-1">Расходники (% от полок)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    max="100"
-                    step="5"
-                    value={consumablesPercent}
-                    onChange={(e) => setConsumablesPercent(Number(e.target.value))}
-                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 outline-none"
-                  />
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-zinc-400 mb-1">Интервал каравана (дней)</label>
-                  <input
-                    type="number"
-                    min="1"
-                    max="60"
-                    required
-                    value={supplyIntervalDays}
-                    onChange={(e) => setSupplyIntervalDays(Number(e.target.value))}
-                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-3 py-2 outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-zinc-400 mb-1">Множитель цен</label>
-                  <select
-                    value={Number(baseMultiplier).toFixed(1)}
-                    onChange={(e) => setBaseMultiplier(parseFloat(e.target.value))}
-                    className="w-full bg-zinc-950 border border-zinc-800 rounded-lg px-2 py-2 outline-none text-amber-300 font-semibold cursor-pointer"
-                  >
-                    <option value="0.8">0.8x (-20%)</option>
-                    <option value="0.9">0.9x (-10%)</option>
-                    <option value="1.0">1.0x (Норма)</option>
-                    <option value="1.2">1.2x (+20%)</option>
-                    <option value="1.5">1.5x (+50%)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="pt-3 border-t border-zinc-800 flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowCreateModal(false)}
-                  className="px-4 py-2 bg-zinc-800 hover:bg-zinc-700 text-zinc-300 rounded-lg transition cursor-pointer"
-                >
-                  Отмена
-                </button>
-                <button
-                  type="submit"
-                  disabled={busy}
-                  className="px-5 py-2 bg-zinc-100 hover:bg-white text-zinc-950 font-medium rounded-lg transition cursor-pointer disabled:opacity-40"
-                >
-                  Сгенерировать лавку
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
 
       {/* Модальное окно добавления предмета на витрину */}
       {showAddModal && (
@@ -976,64 +809,15 @@ export default function ShopPage() {
         </div>
       )}
 
-      {/* Модальное окно чёрного списка */}
-      {showBlacklistModal && (
-        <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-xl p-6 space-y-4 max-h-[85vh] flex flex-col shadow-2xl">
-            <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
-              <div className="flex items-center gap-2">
-                <Ban className="w-5 h-5 text-red-400" />
-                <h3 className="text-base font-semibold text-white">
-                  Чёрный список лавки: {shop?.name || ""}
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowBlacklistModal(false)}
-                className="text-zinc-500 hover:text-zinc-300 text-lg px-2 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <p className="text-xs text-zinc-400">
-              Эти предметы исключены из поставок каравана конкретно в эту лавку.
-            </p>
-
-            <div className="overflow-y-auto flex-1 space-y-1.5 pr-1 max-h-[50vh]">
-              {shop && (
-                <CatalogResults
-                  search=""
-                  blacklistShopId={shop.id}
-                  reloadKey={shop.blacklisted_items.join(",")}
-                  emptyText="В этой лавке нет запрещенных предметов"
-                >
-                  {(results) => results.map((ci) => (
-                    <div
-                      key={ci.id}
-                      className="flex items-center justify-between p-2.5 rounded-lg bg-zinc-950 border border-red-900/30 text-xs"
-                    >
-                      <div>
-                        <span className="font-medium text-white block">{ci.name}</span>
-                        <span className="text-zinc-500 text-[11px]">
-                          {ci.category} • {ci.rarity}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={(e) => handleToggleBlacklist(ci.id, e)}
-                        disabled={locked}
-                        className="bg-zinc-900 hover:bg-zinc-800 text-red-400 border border-zinc-800 hover:border-red-800/50 px-2.5 py-1 rounded transition text-xs cursor-pointer disabled:opacity-40"
-                      >
-                        Разбанить
-                      </button>
-                    </div>
-                  ))}
-                </CatalogResults>
-              )}
-            </div>
-          </div>
-        </div>
+      {(shopForm === "create" || (shopForm === "edit" && shop && isShopReady)) && (
+        <ShopSettingsModal
+          key={shopForm === "edit" ? shop?.id : "new"}
+          shop={shopForm === "edit" ? shop : null}
+          categories={availableCategories}
+          busy={busy}
+          onSave={handleSaveShop}
+          onClose={() => setShopForm(null)}
+        />
       )}
 
       {/* Модальное окно спецзаказов */}
@@ -1119,6 +903,13 @@ export default function ShopPage() {
                   Заказ
                 </button>
               </div>
+
+              {shop && (
+                <div className="md:col-span-2 md:col-start-3 text-zinc-500">
+                  Срок с учётом лавки:{" "}
+                  {Math.max(1, Math.ceil(orderDays * shop.order_speed_multiplier - 1e-9))} дн.
+                </div>
+              )}
             </form>
 
             <div className="overflow-y-auto flex-1 space-y-2 pr-1 max-h-[50vh]">

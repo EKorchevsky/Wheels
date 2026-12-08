@@ -5,8 +5,13 @@ import {
   PaginatedItemsResponse,
   Shop,
   ShopCreatePayload,
+  ShopSettings,
   ShopShort,
   SpecialOrder,
+  Spell,
+  SpellFilters,
+  SpellImportResult,
+  SpellPayload,
   Taxonomy,
 } from "@/types";
 
@@ -64,6 +69,18 @@ export function createShop(payload: ShopCreatePayload): Promise<Shop> {
       body: JSON.stringify(payload),
     },
     "Ошибка создания лавки",
+  );
+}
+
+export function updateShopSettings(shopId: number, settings: ShopSettings): Promise<Shop> {
+  return request<Shop>(
+    `/shops/${shopId}/settings`,
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(settings),
+    },
+    "Не удалось сохранить настройки лавки",
   );
 }
 
@@ -310,5 +327,65 @@ export function importCatalogJson(
       body: formData,
     },
     "Ошибка импорта каталога",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Spells
+// ---------------------------------------------------------------------------
+
+function spellQuery(filters: SpellFilters): string {
+  const query = new URLSearchParams();
+  if (filters.search?.trim()) query.set("search", filters.search.trim());
+  if (filters.level && filters.level !== "Все") query.set("level", filters.level);
+  if (filters.school && filters.school !== "Все") query.set("school", filters.school);
+  return query.toString();
+}
+
+export function fetchSpells(filters: SpellFilters): Promise<Spell[]> {
+  return request<Spell[]>(
+    `/spells/?${spellQuery(filters)}`,
+    { cache: "no-store" },
+    "Ошибка загрузки заклинаний",
+  );
+}
+
+export function saveSpell(data: SpellPayload, spellId?: number): Promise<Spell> {
+  return request<Spell>(
+    spellId === undefined ? "/spells/" : `/spells/${spellId}`,
+    {
+      method: spellId === undefined ? "POST" : "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    },
+    "Ошибка сохранения заклинания",
+  );
+}
+
+export async function deleteSpell(spellId: number): Promise<void> {
+  await request<{ status: string }>(
+    `/spells/${spellId}`,
+    { method: "DELETE" },
+    "Ошибка удаления заклинания",
+  );
+}
+
+export function deleteSpells(filters: SpellFilters): Promise<{ deleted: number }> {
+  return request<{ deleted: number }>(
+    `/spells/?${spellQuery(filters)}`,
+    { method: "DELETE" },
+    "Ошибка массового удаления",
+  );
+}
+
+export function importSpells(json: string): Promise<SpellImportResult> {
+  return request<SpellImportResult>(
+    "/spells/import",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: json,
+    },
+    "Ошибка импорта заклинаний",
   );
 }

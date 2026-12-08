@@ -1,4 +1,5 @@
 from sqlalchemy import (
+    Boolean,
     Column,
     DateTime,
     Float,
@@ -8,6 +9,7 @@ from sqlalchemy import (
     String,
     Text,
     UniqueConstraint,
+    false,
     func,
 )
 from sqlalchemy.orm import relationship
@@ -24,7 +26,7 @@ class HexMap(Base):
     image_width = Column(Integer, nullable=False, default=2000, server_default="2000")
     image_height = Column(Integer, nullable=False, default=1500, server_default="1500")
 
-    # Сетка: R12 = hex_radius_px, R6 = hex_radius_px / 2, общий якорь (offset_x, offset_y)
+    # Сетка: R12 = hex_radius_px, R24 = 2 * hex_radius_px, R6 = hex_radius_px / 2, общий якорь (offset_x, offset_y)
     orientation = Column(String, nullable=False, default="flat", server_default="flat")
     hex_radius_px = Column(Float, nullable=False, default=64.0, server_default="64")
     offset_x = Column(Float, nullable=False, default=0.0, server_default="0")
@@ -59,7 +61,7 @@ class HexCell(Base):
 
     id = Column(Integer, primary_key=True)
     map_id = Column(Integer, ForeignKey("hex_maps.id", ondelete="CASCADE"), nullable=False, index=True)
-    scale = Column(String, nullable=False)  # "12m" | "6m"
+    scale = Column(String, nullable=False)  # "24m" | "12m" | "6m"
     q = Column(Integer, nullable=False)
     r = Column(Integer, nullable=False)
 
@@ -73,5 +75,6 @@ class HexCell(Base):
     discovery_status = Column(String, nullable=False, default="unknown", server_default="unknown")
     notes_public = Column(Text, nullable=True)
     notes_dm = Column(Text, nullable=True)
+    has_road = Column(Boolean, nullable=False, default=False, server_default=false())
 
     map = relationship("HexMap", back_populates="cells")

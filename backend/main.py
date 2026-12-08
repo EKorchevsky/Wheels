@@ -1,9 +1,9 @@
 import json
 import os
 from datetime import date, timedelta
-from typing import List, Optional
+from typing import Any, List, Optional
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -19,6 +19,7 @@ import backend.services as services
 from backend.database import get_db
 from backend.encounter_router import router as encounter_router
 from backend.map_router import MAPS_DIR, UPLOADS_ROOT, router as map_router
+from backend.transfer_router import router as transfer_router
 
 SORTABLE_ITEM_COLUMNS = {
     "id": models.Item.id,
@@ -31,6 +32,7 @@ SORTABLE_ITEM_COLUMNS = {
 
 MAX_IMPORT_BYTES = 5 * 1024 * 1024
 MAX_IMPORT_ERRORS = 20
+MAX_IMPORT_SPELLS = 10_000
 
 
 # Схемой БД управляет Alembic: перед запуском выполните `alembic upgrade head`
@@ -56,6 +58,7 @@ app.add_middleware(
 
 app.include_router(encounter_router)
 app.include_router(map_router)
+app.include_router(transfer_router)
 
 MAPS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/uploads", StaticFiles(directory=str(UPLOADS_ROOT)), name="uploads")
@@ -202,6 +205,10 @@ def delete_catalog_item(item_id: int, db: Session = Depends(get_db)):
             blacklist.remove(item_id)
             shop.blacklisted_items = blacklist
             flag_modified(shop, "blacklisted_items")
+        if item_id in (shop.whitelist or []):
+            shop.whitelist = [i for i in shop.whitelist if i != item_id]
+        if any(e["item_id"] == item_id for e in (shop.base_shelf or [])):
+            shop.base_shelf = [e for e in shop.base_shelf if e["item_id"] != item_id]
 
     db.delete(item)
     db.commit()
@@ -220,6 +227,9 @@ def export_items_json(db: Session = Depends(get_db)):
             "is_consumable": item.is_consumable,
             "base_price": item.base_price,
             "is_template": item.is_template,
+            "is_enspelled": item.is_enspelled,
+            "enspelled_schools": item.enspelled_schools,
+            "enspelled_levels": item.enspelled_levels,
             "source_url": item.source_url,
         }
         for item in items
@@ -242,7 +252,10 @@ def import_items_json(file: UploadFile = File(...), db: Session = Depends(get_db
     if not isinstance(data, list):
         raise HTTPException(status_code=400, detail="JSON должен содержать список предметов")
 
-    existing_names = {name for (name,) in db.query(models.Item.name).all()}
+    # Одноимённые предметы разной редкости или категории — не дубликаты
+    existing_keys = set(
+        db.query(models.Item.name, models.Item.category, models.Item.rarity).all()
+    )
     created_count = 0
     skipped_count = 0
     errors: List[str] = []
@@ -258,18 +271,146 @@ def import_items_json(file: UploadFile = File(...), db: Session = Depends(get_db
                 errors.append(f"#{index}: {field}: {first['msg']}")
             continue
 
-        if item_data.name in existing_names:
+        key = (item_data.name, item_data.category, item_data.rarity)
+        if key in existing_keys:
             skipped_count += 1
             if len(errors) < MAX_IMPORT_ERRORS:
-                errors.append(f"#{index}: дубликат по названию")
+                errors.append(f"#{index}: дубликат (название, категория, редкость)")
             continue
 
         db.add(models.Item(**item_data.model_dump()))
-        existing_names.add(item_data.name)
+        existing_keys.add(key)
         created_count += 1
 
     db.commit()
     return {"created": created_count, "skipped": skipped_count, "errors": errors}
+
+
+# -------------------------------------------------------------------------
+# Маршруты: Заклинания (Spells)
+# -------------------------------------------------------------------------
+
+
+def filtered_spells(
+    db: Session, search: Optional[str], level: Optional[int], school: Optional[str]
+):
+    query = db.query(models.Spell)
+    if search and search.strip():
+        query = query.filter(models.Spell.name.ilike(f"%{search.strip()}%"))
+    if level is not None:
+        query = query.filter(models.Spell.level == level)
+    if school and school != "Все":
+        query = query.filter(models.Spell.school == schemas.normalize_school(school))
+    return query
+
+
+def get_spell_or_404(db: Session, spell_id: int) -> models.Spell:
+    spell = db.query(models.Spell).filter(models.Spell.id == spell_id).first()
+    if not spell:
+        raise HTTPException(status_code=404, detail="Заклинание не найдено")
+    return spell
+
+
+@app.get("/spells/", response_model=List[schemas.SpellOut], tags=["Spells"])
+def list_spells(
+    search: Optional[str] = None,
+    level: Optional[int] = Query(default=None, ge=0, le=9),
+    school: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    query = filtered_spells(db, search, level, school)
+    return query.order_by(models.Spell.level, models.Spell.name, models.Spell.id).all()
+
+
+@app.post("/spells/", response_model=schemas.SpellOut, tags=["Spells"])
+def create_spell(payload: schemas.SpellCreate, db: Session = Depends(get_db)):
+    spell = models.Spell(**payload.model_dump())
+    db.add(spell)
+    db.commit()
+    db.refresh(spell)
+    return spell
+
+
+@app.post("/spells/import", tags=["Spells"])
+def import_spells(payload: Any = Body(...), db: Session = Depends(get_db)):
+    data = payload.get("spell") if isinstance(payload, dict) else payload
+    if not isinstance(data, list):
+        raise HTTPException(
+            status_code=400,
+            detail='Ожидается список заклинаний или объект вида {"spell": [...]}',
+        )
+    if len(data) > MAX_IMPORT_SPELLS:
+        raise HTTPException(status_code=413, detail=f"Больше {MAX_IMPORT_SPELLS} записей")
+
+    # casefold в Python: lower() в SQLite не понимает кириллицу
+    existing = {spell.name.casefold(): spell for spell in db.query(models.Spell).all()}
+    created = updated = skipped = 0
+    errors: List[str] = []
+
+    for index, raw in enumerate(data, start=1):
+        try:
+            spell_data = schemas.SpellCreate.model_validate(services.spell_from_import(raw))
+        except ValidationError as exc:
+            skipped += 1
+            if len(errors) < MAX_IMPORT_ERRORS:
+                first = exc.errors()[0]
+                field = ".".join(str(part) for part in first["loc"]) or "запись"
+                errors.append(f"#{index}: {field}: {first['msg']}")
+            continue
+
+        spell = existing.get(spell_data.name.casefold())
+        if spell is None:
+            spell = models.Spell(**spell_data.model_dump())
+            db.add(spell)
+            existing[spell_data.name.casefold()] = spell
+            created += 1
+            continue
+
+        # Пустые поля импорта не затирают заполненные
+        changes = {
+            key: value
+            for key, value in spell_data.model_dump(exclude={"name"}).items()
+            if value is not None and getattr(spell, key) != value
+        }
+        for key, value in changes.items():
+            setattr(spell, key, value)
+        if changes:
+            updated += 1
+        else:
+            skipped += 1
+
+    db.commit()
+    return {"created": created, "updated": updated, "skipped": skipped, "errors": errors}
+
+
+@app.put("/spells/{spell_id}", response_model=schemas.SpellOut, tags=["Spells"])
+def update_spell(spell_id: int, payload: schemas.SpellCreate, db: Session = Depends(get_db)):
+    spell = get_spell_or_404(db, spell_id)
+    for key, value in payload.model_dump().items():
+        setattr(spell, key, value)
+    db.commit()
+    db.refresh(spell)
+    return spell
+
+
+@app.delete("/spells/", tags=["Spells"])
+def delete_spells(
+    search: Optional[str] = None,
+    level: Optional[int] = Query(default=None, ge=0, le=9),
+    school: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    """Массовое удаление по тем же фильтрам, что и список; без фильтров — всё."""
+    deleted = filtered_spells(db, search, level, school).delete(synchronize_session=False)
+    db.commit()
+    return {"deleted": deleted}
+
+
+@app.delete("/spells/{spell_id}", tags=["Spells"])
+def delete_spell(spell_id: int, db: Session = Depends(get_db)):
+    db.delete(get_spell_or_404(db, spell_id))
+    db.commit()
+    return {"status": "ok", "deleted_id": spell_id}
 
 
 # -------------------------------------------------------------------------
@@ -287,6 +428,7 @@ def create_shop(payload: schemas.ShopCreate, db: Session = Depends(get_db)):
     start = services.normalize_date(payload.start_date) if payload.start_date else date.today()
     slots = payload.total_slots
     interval = payload.supply_interval_days
+    services.validate_item_ids(payload, db)
 
     new_shop = models.Shop(
         name=payload.name,
@@ -300,6 +442,11 @@ def create_shop(payload: schemas.ShopCreate, db: Session = Depends(get_db)):
         current_date=start,
         next_supply_date=start + timedelta(days=interval),
         blacklisted_items=list(payload.blacklisted_items),
+        base_shelf=[entry.model_dump() for entry in payload.base_shelf],
+        whitelist=list(payload.whitelist),
+        price_limit=payload.price_limit,
+        order_speed_multiplier=payload.order_speed_multiplier,
+        rarity_weights=payload.rarity_weights,
     )
     db.add(new_shop)
     db.flush()
@@ -334,6 +481,43 @@ def delete_shop(shop_id: int, db: Session = Depends(get_db)):
     db.delete(shop)
     db.commit()
     return {"detail": f"Магазин '{shop_name}' успешно удален"}
+
+
+@app.put("/shops/{shop_id}/settings", tags=["Shops"])
+def update_shop_settings(
+    shop_id: int,
+    payload: schemas.ShopSettings,
+    db: Session = Depends(get_db),
+):
+    shop = services.lock_shop(db, shop_id)
+    services.validate_item_ids(payload, db)
+
+    shop.name = payload.name
+    shop.city = payload.city
+    shop.total_slots = payload.total_slots
+    shop.consumable_ratio = payload.consumable_ratio
+    shop.allowed_categories = payload.allowed_categories
+    shop.blacklisted_items = list(payload.blacklisted_items)
+    if payload.supply_interval_days != shop.supply_interval_days:
+        shop.supply_interval_days = payload.supply_interval_days
+        # Сокращённый интервал приближает уже назначенный караван
+        shop.next_supply_date = min(
+            services.normalize_date(shop.next_supply_date),
+            services.normalize_date(shop.current_date)
+            + timedelta(days=payload.supply_interval_days),
+        )
+    if payload.price_multiplier != shop.price_multiplier:
+        services.apply_price_multiplier(shop, payload.price_multiplier, db)
+
+    shop.base_shelf = [entry.model_dump() for entry in payload.base_shelf]
+    shop.whitelist = list(payload.whitelist)
+    shop.price_limit = payload.price_limit
+    shop.order_speed_multiplier = payload.order_speed_multiplier
+    shop.rarity_weights = payload.rarity_weights
+    services.sync_base_shelf(shop, db)
+
+    db.commit()
+    return services.get_shop_data(shop_id=shop.id, db=db)
 
 
 @app.post("/shops/{shop_id}/blacklist", tags=["Shops"])
@@ -392,25 +576,7 @@ def update_price_multiplier(
 ):
     shop = services.lock_shop(db, shop_id)
 
-    old_multiplier = (
-        float(shop.price_multiplier)
-        if (shop.price_multiplier and shop.price_multiplier > 0)
-        else 1.0
-    )
-    new_multiplier = max(0.1, float(payload.price_multiplier))
-    shop.price_multiplier = new_multiplier
-
-    current_items = (
-        db.query(models.ShopInventory)
-        .filter(models.ShopInventory.shop_id == shop_id)
-        .all()
-    )
-    for inv in current_items:
-        if inv.custom_name and inv.custom_name.startswith("[Заказ:"):
-            continue
-        if inv.base_price is None:
-            inv.base_price = services.base_from_price(inv.price, old_multiplier)
-        inv.price = services.price_from_base(inv.base_price, new_multiplier)
+    services.apply_price_multiplier(shop, max(0.1, float(payload.price_multiplier)), db)
 
     db.commit()
     db.refresh(shop)
@@ -441,17 +607,28 @@ def add_item_to_shop(
         final_price = payload.custom_price
         base_price = services.base_from_price(final_price, shop.price_multiplier)
 
+    custom_name, custom_sub_category = payload.custom_name, payload.custom_sub_category
+    if not custom_name:
+        custom_name, custom_sub_category = services.resolve_manual_item(
+            item, custom_sub_category, db
+        )
+
     existing = (
         db.query(models.ShopInventory)
         .filter(
             models.ShopInventory.shop_id == shop.id,
             models.ShopInventory.item_id == item.id,
-            models.ShopInventory.custom_name.is_(None),
+            models.ShopInventory.custom_name == custom_name,
+            models.ShopInventory.is_base_shelf.is_(False),
         )
         .first()
     )
 
-    if existing and not payload.custom_name and not payload.custom_sub_category:
+    if (
+        existing
+        and not payload.custom_name
+        and payload.custom_sub_category in (None, existing.custom_sub_category)
+    ):
         existing.quantity += payload.quantity
         existing.price = final_price
         existing.base_price = base_price
@@ -464,12 +641,12 @@ def add_item_to_shop(
                 quantity=payload.quantity,
                 price=final_price,
                 base_price=base_price,
-                custom_name=payload.custom_name,
-                custom_sub_category=payload.custom_sub_category,
+                custom_name=custom_name,
+                custom_sub_category=custom_sub_category,
             )
         )
 
-    name_display = payload.custom_name or item.name
+    name_display = custom_name or item.name
     db.add(
         models.ShopLog(
             shop_id=shop.id,
@@ -505,6 +682,7 @@ def sell_shop_item(shop_id: int, inventory_id: int, db: Session = Depends(get_db
     if inv.quantity <= 0:
         log_msg += " [Товар закончился]"
         db.delete(inv)
+        services.sync_base_shelf(shop, db)
 
     db.add(
         models.ShopLog(
@@ -553,6 +731,7 @@ def update_inventory_item(
     if payload.quantity is not None:
         if payload.quantity <= 0:
             db.delete(inv_item)
+            services.sync_base_shelf(shop, db)
             db.commit()
             return {"detail": "Товар удален из витрины (количество 0)"}
         inv_item.quantity = payload.quantity
@@ -565,6 +744,11 @@ def update_inventory_item(
 @app.delete("/inventory/{inventory_id}", tags=["Inventory"])
 def delete_inventory_item(inventory_id: int, db: Session = Depends(get_db)):
     shop, inv_item = lock_inventory(db, inventory_id)
+    if inv_item.is_base_shelf:
+        raise HTTPException(
+            status_code=400,
+            detail="Это товар базовой полки: уберите его в настройках лавки",
+        )
 
     db.delete(inv_item)
     db.commit()
@@ -616,7 +800,9 @@ def create_special_order(
         raise HTTPException(status_code=404, detail="Предмет не найден")
 
     curr = services.normalize_date(shop.current_date)
-    delivery = curr + timedelta(days=payload.days_to_deliver)
+    delivery = curr + timedelta(
+        days=services.order_delivery_days(payload.days_to_deliver, shop.order_speed_multiplier)
+    )
     price = (
         payload.custom_price
         if payload.custom_price is not None

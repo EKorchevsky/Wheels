@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, func
+from sqlalchemy import Boolean, Column, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, String, Text, false, func
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import relationship
 
@@ -20,6 +20,28 @@ class Item(Base):
     is_consumable = Column(Boolean, default=False, nullable=False)
     base_price = Column(Integer, default=50, nullable=False)
     is_template = Column(Boolean, default=False, nullable=False)
+    # При выкладке на витрину получает случайное заклинание в скобках
+    is_enspelled = Column(Boolean, nullable=False, default=False, server_default=false())
+    # NULL или [] — любые школы
+    enspelled_schools = Column(JSON(none_as_null=True), nullable=True)
+    # NULL или [] — круги по редкости (DMG 2024)
+    enspelled_levels = Column(JSON(none_as_null=True), nullable=True)
+
+
+class Spell(Base):
+    __tablename__ = "spells"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String, nullable=False, index=True)
+    # 0 — заговор, 1–9 — круги
+    level = Column(Integer, nullable=False, default=0, server_default="0")
+    school = Column(String, nullable=True)
+    casting_time = Column(String, nullable=True)
+    range = Column(String, nullable=True)
+    components = Column(String, nullable=True)
+    duration = Column(String, nullable=True)
+    source_url = Column(String, nullable=True)
+    description = Column(Text, nullable=True)
 
 
 class Shop(Base):
@@ -37,6 +59,15 @@ class Shop(Base):
     next_supply_date = Column(Date, nullable=False)
     supply_interval_days = Column(Integer, default=7)
     blacklisted_items = Column(JSON, default=list)
+    # Всегда в наличии: [{item_id, min_qty, max_qty}]
+    base_shelf = Column(JSON, nullable=False, default=list, server_default="[]")
+    # Непустой список ограничивает случайные поставки этими предметами
+    whitelist = Column(JSON, nullable=False, default=list, server_default="[]")
+    # Потолок каталожной цены для поставок каравана, NULL — без ограничения
+    price_limit = Column(Float, nullable=True)
+    order_speed_multiplier = Column(Float, nullable=False, default=1.0, server_default="1.0")
+    # Веса редкостей каравана {редкость: вес}, NULL — стандартные
+    rarity_weights = Column(JSON(none_as_null=True), nullable=True, default=None)
 
     inventory = relationship("ShopInventory", back_populates="shop", cascade="all, delete-orphan")
     logs = relationship("ShopLog", back_populates="shop", cascade="all, delete-orphan")
@@ -73,6 +104,8 @@ class ShopInventory(Base):
     base_price = Column(Float, nullable=True)
     custom_name = Column(String, nullable=True)
     custom_sub_category = Column(String, nullable=True)
+    caravans_survived = Column(Integer, nullable=False, default=0, server_default="0")
+    is_base_shelf = Column(Boolean, nullable=False, default=False, server_default=false())
 
     shop = relationship("Shop", back_populates="inventory")
     item = relationship("Item")

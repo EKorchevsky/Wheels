@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { CatalogItem, Taxonomy } from "@/types";
+import EnspelledSettings, { EMPTY_ENSPELLED } from "@/components/EnspelledSettings";
 import {
   createItem,
   deleteCatalogItem,
@@ -145,6 +146,7 @@ export default function CatalogPage() {
   const [formSubCategory, setFormSubCategory] = useState("");
   const [formRarity, setFormRarity] = useState("Обычный");
   const [formPrice, setFormPrice] = useState(50);
+  const [formEnspelled, setFormEnspelled] = useState(EMPTY_ENSPELLED);
   const [loading, setLoading] = useState(false);
 
   // Модалка редактирования
@@ -157,6 +159,7 @@ export default function CatalogPage() {
   const [editSubCategory, setEditSubCategory] = useState("");
   const [editConsumable, setEditConsumable] = useState(false);
   const [editTemplate, setEditTemplate] = useState(false);
+  const [editEnspelled, setEditEnspelled] = useState(EMPTY_ENSPELLED);
   const [editLoading, setEditLoading] = useState(false);
 
   const [refreshTick, setRefreshTick] = useState(0);
@@ -231,6 +234,7 @@ export default function CatalogPage() {
         base_price: Number(formPrice),
         is_template: isTemplate,
         is_consumable: isConsumable,
+        ...formEnspelled,
       });
       setFormName("");
       setFormSourceUrl("");
@@ -252,6 +256,11 @@ export default function CatalogPage() {
     setEditSubCategory(item.sub_category || "");
     setEditConsumable(Boolean(item.is_consumable));
     setEditTemplate(Boolean(item.is_template));
+    setEditEnspelled({
+      is_enspelled: Boolean(item.is_enspelled),
+      enspelled_schools: item.enspelled_schools ?? [],
+      enspelled_levels: item.enspelled_levels ?? [],
+    });
   }
 
   async function handleSaveEdit(e: React.FormEvent) {
@@ -268,6 +277,7 @@ export default function CatalogPage() {
         sub_category: editCategory === "Щит" ? null : editSubCategory.trim() || null,
         is_consumable: editConsumable,
         is_template: editTemplate,
+        ...editEnspelled,
       });
       setEditingItem(null);
       reloadItems();
@@ -448,6 +458,8 @@ export default function CatalogPage() {
               </div>
             </div>
 
+            <EnspelledSettings value={formEnspelled} onChange={setFormEnspelled} />
+
             <SubCategorySelector
               category={formCategory}
               isTemplate={isTemplate}
@@ -613,7 +625,12 @@ export default function CatalogPage() {
                           DMG
                         </span>
                       )}
-                      {!item.is_consumable && !item.is_template && (
+                      {item.is_enspelled && (
+                        <span className="text-violet-400 bg-violet-950/40 px-1.5 py-0.5 rounded text-[10px] border border-violet-900/50">
+                          Заклинание
+                        </span>
+                      )}
+                      {!item.is_consumable && !item.is_template && !item.is_enspelled && (
                         <span className="text-zinc-600">—</span>
                       )}
                     </td>
@@ -676,7 +693,7 @@ export default function CatalogPage() {
       {/* Модалка редактирования предмета */}
       {editingItem && (
         <div className="fixed inset-0 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-lg p-6 space-y-4 shadow-2xl">
+          <div className="bg-zinc-900 border border-zinc-800 rounded-2xl w-full max-w-lg max-h-full overflow-y-auto p-6 space-y-4 shadow-2xl">
             <div className="flex items-center justify-between border-b border-zinc-800 pb-3">
               <h3 className="text-base font-semibold text-white flex items-center gap-2">
                 <Edit3 className="w-4 h-4 text-amber-400" />
@@ -790,6 +807,8 @@ export default function CatalogPage() {
                   <span>DMG-шаблон</span>
                 </label>
               </div>
+
+              <EnspelledSettings value={editEnspelled} onChange={setEditEnspelled} />
 
               <div className="flex justify-end gap-2 pt-3 border-t border-zinc-800">
                 <button

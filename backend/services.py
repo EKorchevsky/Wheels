@@ -1,3 +1,4 @@
+import math
 import random
 import re
 from datetime import date, datetime, timedelta
@@ -12,6 +13,24 @@ import backend.schemas as schemas
 
 
 MAX_LOG_ENTRIES = 100
+
+# От низшей к высшей: по этому порядку понижается редкость в поставке
+RARITY_ORDER = schemas.ALLOWED_RARITIES
+# Держать в согласии с DEFAULT_RARITY_WEIGHTS в ShopSettingsModal.tsx
+DEFAULT_RARITY_WEIGHTS = dict(zip(RARITY_ORDER, (2000, 400, 40, 4, 1)))
+COLLECTOR_RARITIES = {"Редкий", "Очень редкий", "Легендарный"}
+
+
+def apply_price_multiplier(shop: models.Shop, multiplier: float, db: Session) -> None:
+    """Меняет наценку лавки и пересчитывает цены витрины (кроме спецзаказов)."""
+    old = float(shop.price_multiplier) if (shop.price_multiplier or 0) > 0 else 1.0
+    shop.price_multiplier = multiplier
+    for inv in db.query(models.ShopInventory).filter(models.ShopInventory.shop_id == shop.id).all():
+        if is_order_row(inv):
+            continue
+        if inv.base_price is None:
+            inv.base_price = base_from_price(inv.price, old)
+        inv.price = price_from_base(inv.base_price, multiplier)
 
 
 def normalize_date(val) -> date:
@@ -47,42 +66,296 @@ def base_from_price(price: int, multiplier: Optional[float]) -> float:
     return price / float(multiplier or 1.0)
 
 
-def roll_rarity() -> str:
-    r = random.randint(1, 2445)
-    if r <= 2000:
-        return "Обычный"
-    if r <= 2400:
-        return "Необычный"
-    if r <= 2440:
-        return "Редкий"
-    if r <= 2444:
-        return "Очень редкий"
-    return "Легендарный"
+def effective_rarity_weights(custom: Optional[dict]) -> dict:
+    """Только положительные веса лавки; если таких нет — стандартные."""
+    weights = {r: w for r, w in (custom or {}).items() if r in RARITY_ORDER and w > 0}
+    return weights or DEFAULT_RARITY_WEIGHTS
 
 
-def resolve_template_item(item: models.Item) -> Tuple[Optional[str], Optional[str]]:
+def roll_rarity(weights: dict) -> str:
+    return random.choices(list(weights), weights=list(weights.values()))[0]
+
+
+# DMG 2024: круги заклинания в заговорённом предмете по редкости
+ENSPELLED_LEVELS = {
+    "Необычный": (0, 1),
+    "Редкий": (2, 3),
+    "Очень редкий": (4, 5),
+    "Легендарный": (6, 7, 8),
+}
+# Род подтипов из ITEM_TAXONOMY для согласования прилагательного; остальные — мужской
+FEMININE_SUBS = {
+    "Булава", "Вязанка дротиков", "Глефа", "Пика", "Рапира", "Секира",
+    "Проклепанная кожа", "Кольчужная рубаха", "Кираса",
+}
+NEUTER_SUBS = {"Копье"}
+PLURAL_SUBS = {"Полулаты", "Латы"}
+# Только для согласования названия; подстановка заклинания зависит от is_enspelled
+ENSPELLED_BASE_RE = re.compile(
+    r"(Заговор[её]нн\w+|Зачарованн\w+|Enspelled)\s+(?:оружие|броня|доспех|weapon|armou?r)",
+    flags=re.IGNORECASE,
+)
+
+
+# Уточнение круга в конце названия: «(заговор)», «(3-й уровень)», «, заговор», «, 3-й уровень»
+LEVEL_SUFFIX_RE = re.compile(
+    r"(?:\s*\((?:заговор|[1-9]-й уровень)\)|\s*,\s*(?:заговор|[1-9]-й уровень))\s*$",
+    flags=re.IGNORECASE,
+)
+
+
+def enspelled_spell_names(item: models.Item, spells: list) -> list[str]:
+    """Подходящие предмету заклинания: по кругу и, если получается, по школе."""
+    levels = item.enspelled_levels or ENSPELLED_LEVELS.get(item.rarity, (0,))
+    by_level = [s for s in spells if s.level in levels]
+    schools = set(item.enspelled_schools or [])
+    by_school = [s for s in by_level if schemas.normalize_school(s.school) in schools]
+    return list(dict.fromkeys(s.name for s in by_school or by_level))
+
+
+def agreed_base_name(item_name: str, sub: str) -> Optional[str]:
+    """«Зачарованное оружие» + «Секира» → «Зачарованная секира»; None, если фразы нет."""
+    match = ENSPELLED_BASE_RE.search(item_name)
+    if not match:
+        return None
+    stem = "Зачарованн" if match[1].lower().startswith("зачар") else "Заговорённ"
+    if sub in FEMININE_SUBS:
+        ending = "ая"
+    elif sub in NEUTER_SUBS:
+        ending = "ое"
+    elif sub in PLURAL_SUBS:
+        ending = "ые"
+    else:
+        ending = "ый"
+    return f"{item_name[:match.start()]}{stem}{ending} {sub.lower()}{item_name[match.end():]}"
+
+
+def template_variants(
+    item: models.Item, spells: list = ()
+) -> list[Tuple[Optional[str], Optional[str]]]:
+    """Все пары (название, подтип), под которыми предмет может лечь на витрину.
+
+    spells — строки таблицы заклинаний для предметов с is_enspelled.
+    """
+    subs = []
+    if item.is_template:
+        if item.sub_category:
+            subs = [x.strip() for x in item.sub_category.split(",") if x.strip()]
+        else:
+            subs = schemas.ITEM_TAXONOMY.get(item.category, [])
+
+    variants = []
+    for sub in subs:
+        agreed = agreed_base_name(item.name, sub)
+        if agreed:
+            variants.append((agreed, sub))
+            continue
+        for word in ("доспех", "оружие"):
+            if re.search(word, item.name, flags=re.IGNORECASE):
+                name = re.sub(word, sub, item.name, count=1, flags=re.IGNORECASE)
+                break
+        else:
+            name = f"{sub} ({item.name})"
+        variants.append((name, sub))
+    variants = variants or [(None, None)]
+
+    spell_names = enspelled_spell_names(item, spells) if item.is_enspelled else []
+    if not spell_names:
+        return variants
+    return [
+        (f"{LEVEL_SUFFIX_RE.sub('', name or item.name)} ({spell})", sub)
+        for name, sub in variants
+        for spell in spell_names
+    ]
+
+
+def resolve_template_item(
+    item: models.Item, spells: list = ()
+) -> Tuple[Optional[str], Optional[str]]:
     """Превращает DMG-шаблон в конкретный экземпляр с выбранным подтипом и названием."""
-    if not item.is_template:
-        return None, None
+    return random.choice(template_variants(item, spells))
 
-    if item.sub_category:
-        subs = [s.strip() for s in item.sub_category.split(",") if s.strip()]
-    else:
-        subs = schemas.ITEM_TAXONOMY.get(item.category, [])
 
-    if not subs:
-        return None, None
+def load_spells(db: Session) -> list:
+    return (
+        db.query(models.Spell.name, models.Spell.level, models.Spell.school)
+        .order_by(models.Spell.id)
+        .all()
+    )
 
-    custom_sub_category = random.choice(subs)
 
-    if re.search(r"доспех", item.name, flags=re.IGNORECASE):
-        custom_name = re.sub(r"доспех", custom_sub_category, item.name, count=1, flags=re.IGNORECASE)
-    elif re.search(r"оружие", item.name, flags=re.IGNORECASE):
-        custom_name = re.sub(r"оружие", custom_sub_category, item.name, count=1, flags=re.IGNORECASE)
-    else:
-        custom_name = f"{custom_sub_category} ({item.name})"
+def resolve_manual_item(
+    item: models.Item, sub_category: Optional[str], db: Session
+) -> Tuple[Optional[str], Optional[str]]:
+    """Резолвер для ручной выкладки; выбранный вручную подтип сохраняется."""
+    variants = template_variants(item, load_spells(db) if item.is_enspelled else [])
+    if sub_category:
+        variants = [v for v in variants if v[1] == sub_category] or [(None, sub_category)]
+    name, sub = random.choice(variants)
+    return name, sub_category or sub
 
-    return custom_name, custom_sub_category
+
+# -- Импорт заклинаний ---------------------------------------------------------
+
+UNIT_LABELS = {
+    "action": "действие", "bonus": "бонусное действие", "reaction": "реакция",
+    "round": "раунд", "minute": "мин.", "hour": "ч.", "day": "дн.",
+    "feet": "фт.", "miles": "миль", "self": "на себя", "touch": "касание",
+    "sight": "в пределах видимости", "unlimited": "неограниченно",
+}
+
+
+def _unit(value) -> str:
+    return UNIT_LABELS.get(str(value), str(value))
+
+
+def _casting_time(value) -> str:
+    return ", ".join(f"{t.get('number', 1)} {_unit(t.get('unit', ''))}" for t in value)
+
+
+def _range(value) -> str:
+    distance = value.get("distance") or {}
+    unit = _unit(distance.get("type", value.get("type", "")))
+    amount = distance.get("amount")
+    text = f"{amount} {unit}" if amount is not None else unit
+    shape = value.get("type")
+    return text if shape in (None, "point", "special") else f"{text} ({shape})"
+
+
+def _components(value) -> str:
+    parts = [label for key, label in (("v", "В"), ("s", "С")) if value.get(key)]
+    material = value.get("m")
+    if material:
+        if isinstance(material, dict):
+            material = material.get("text")
+        parts.append(f"М ({material})" if isinstance(material, str) else "М")
+    return ", ".join(parts)
+
+
+def _duration(value) -> str:
+    result = []
+    for entry in value:
+        kind = entry.get("type")
+        if kind == "timed":
+            span = entry.get("duration") or {}
+            text = f"{span.get('amount', 1)} {_unit(span.get('type', ''))}"
+        else:
+            text = {"instant": "мгновенная", "permanent": "пока не рассеется"}.get(kind, "особая")
+        result.append(f"Концентрация, до {text}" if entry.get("concentration") else text)
+    return ", ".join(result)
+
+
+def _entries_text(node) -> str:
+    if isinstance(node, str):
+        return re.sub(r"\{@\w+ ([^|{}]*)[^{}]*\}", r"\1", node)
+    if isinstance(node, list):
+        return "\n".join(filter(None, map(_entries_text, node)))
+    if isinstance(node, dict):
+        body = _entries_text(node.get("entries") or node.get("items") or node.get("entry") or [])
+        return "\n".join(filter(None, (node.get("name"), body)))
+    return ""
+
+
+def spell_from_import(raw):
+    """Приводит запись 5e.tools к полям SpellCreate; простые записи не меняет."""
+    if not isinstance(raw, dict):
+        return raw
+    data = dict(raw)
+    for key, expected, convert in (
+        ("casting_time", list, _casting_time),
+        ("range", dict, _range),
+        ("components", dict, _components),
+        ("duration", list, _duration),
+    ):
+        source = raw.get("time" if key == "casting_time" else key)
+        if isinstance(source, expected):
+            try:
+                data[key] = convert(source) or None
+            except (AttributeError, TypeError):
+                data[key] = None  # неожиданная структура не должна ронять импорт
+    if not data.get("description") and raw.get("entries"):
+        data["description"] = _entries_text(
+            [raw.get("entries"), raw.get("entriesHigherLevel") or []]
+        )
+    return data
+
+
+def is_order_row(inv: models.ShopInventory) -> bool:
+    return bool(inv.custom_name and inv.custom_name.startswith("[Заказ:"))
+
+
+def departure_chance(rarity: str, caravans_survived: int) -> float:
+    """Вероятность, что старый товар уйдёт с пришедшим караваном."""
+    if rarity == "Обычный" or caravans_survived >= 2:
+        return 1.0
+    if rarity == "Необычный":
+        return 0.5
+    return 0.5 if caravans_survived == 1 else 0.0
+
+
+def order_delivery_days(days: int, multiplier: Optional[float]) -> int:
+    # Вычитание гасит погрешность float: 10 * 1.1 не должно стать 12 днями
+    return max(1, math.ceil(days * float(multiplier or 1.0) - 1e-9))
+
+
+def validate_item_ids(settings: schemas.ShopSettings, db: Session) -> None:
+    wanted = {e.item_id for e in settings.base_shelf} | set(settings.whitelist)
+    if not wanted:
+        return
+    found = {i for (i,) in db.query(models.Item.id).filter(models.Item.id.in_(wanted)).all()}
+    missing = sorted(wanted - found)
+    if missing:
+        raise HTTPException(status_code=422, detail=f"Нет предметов в каталоге: {missing}")
+
+
+def sync_base_shelf(shop: models.Shop, db: Session, reroll: bool = False) -> None:
+    """Приводит витрину в соответствие с базовой полкой.
+
+    Отсутствующие позиции выкладываются, лишние убираются. reroll перебрасывает
+    количество у всех (приход каравана). Без него частично распроданные позиции
+    не пополняются, а превышающие max_qty перебрасываются.
+    """
+    db.flush()
+    config = {e["item_id"]: e for e in (shop.base_shelf or [])}
+    rows = (
+        db.query(models.ShopInventory)
+        .filter(
+            models.ShopInventory.shop_id == shop.id,
+            models.ShopInventory.is_base_shelf.is_(True),
+        )
+        .all()
+    )
+
+    present = set()
+    for inv in rows:
+        entry = config.get(inv.item_id)
+        if not entry or inv.item_id in present or inv.quantity <= 0:
+            db.delete(inv)
+            continue
+        present.add(inv.item_id)
+        if reroll or inv.quantity > entry["max_qty"]:
+            inv.quantity = random.randint(entry["min_qty"], entry["max_qty"])
+
+    missing = [item_id for item_id in config if item_id not in present]
+    if missing:
+        spells = load_spells(db)
+        for item in db.query(models.Item).filter(models.Item.id.in_(missing)).all():
+            entry = config[item.id]
+            custom_name, custom_sub_category = resolve_template_item(item, spells)
+            db.add(
+                models.ShopInventory(
+                    shop_id=shop.id,
+                    item_id=item.id,
+                    target_date=normalize_date(shop.current_date),
+                    quantity=random.randint(entry["min_qty"], entry["max_qty"]),
+                    price=price_from_base(item.base_price, shop.price_multiplier),
+                    base_price=float(item.base_price),
+                    custom_name=custom_name,
+                    custom_sub_category=custom_sub_category,
+                    is_base_shelf=True,
+                )
+            )
+    db.flush()
 
 
 def get_shop_data(shop_id: int, db: Session) -> dict:
@@ -114,6 +387,8 @@ def get_shop_data(shop_id: int, db: Session) -> dict:
             "is_consumable": item.is_consumable,
             "is_template": item.is_template,
             "source_url": item.source_url,
+            "is_base_shelf": inv.is_base_shelf,
+            "caravans_survived": inv.caravans_survived,
         })
 
     recent_logs = (
@@ -128,6 +403,21 @@ def get_shop_data(shop_id: int, db: Session) -> dict:
         for log in recent_logs
     ]
 
+    # Названия для редактора настроек
+    referenced_ids = (
+        {e["item_id"] for e in (shop.base_shelf or [])}
+        | set(shop.whitelist or [])
+        | set(shop.blacklisted_items or [])
+    )
+    referenced_items = []
+    if referenced_ids:
+        referenced_items = [
+            {"id": item_id, "name": name}
+            for item_id, name in db.query(models.Item.id, models.Item.name)
+            .filter(models.Item.id.in_(referenced_ids))
+            .all()
+        ]
+
     return {
         "id": shop.id,
         "name": shop.name,
@@ -137,6 +427,16 @@ def get_shop_data(shop_id: int, db: Session) -> dict:
         "current_date": str(shop.current_date),
         "next_supply_date": str(shop.next_supply_date),
         "blacklisted_items": shop.blacklisted_items or [],
+        "total_slots": shop.total_slots or 12,
+        "consumable_ratio": 30 if shop.consumable_ratio is None else shop.consumable_ratio,
+        "supply_interval_days": shop.supply_interval_days or 7,
+        "allowed_categories": shop.allowed_categories,
+        "base_shelf": shop.base_shelf or [],
+        "whitelist": shop.whitelist or [],
+        "price_limit": shop.price_limit,
+        "order_speed_multiplier": shop.order_speed_multiplier,
+        "rarity_weights": shop.rarity_weights,
+        "referenced_items": referenced_items,
         "items": items_data,
         "logs": logs_data,
     }
@@ -161,6 +461,8 @@ def save_shop_snapshot(shop_id: int, db: Session, max_depth: int = 5) -> None:
             "target_date": inv.target_date.isoformat() if inv.target_date else None,
             "custom_name": inv.custom_name,
             "custom_sub_category": inv.custom_sub_category,
+            "caravans_survived": inv.caravans_survived,
+            "is_base_shelf": inv.is_base_shelf,
         }
         for inv in inv_items
     ]
@@ -255,8 +557,13 @@ def restore_shop_snapshot(shop: models.Shop, db: Session) -> dict:
                 ),
                 custom_name=entry.get("custom_name"),
                 custom_sub_category=entry.get("custom_sub_category"),
+                caravans_survived=entry.get("caravans_survived", 0),
+                is_base_shelf=entry.get("is_base_shelf", False),
             )
         )
+
+    # Настройки лавки не откатываются: базовая полка берётся текущая
+    sync_base_shelf(shop, db)
 
     if "orders" in state:
         saved_order_ids = {o["id"] for o in state["orders"]}
@@ -296,7 +603,7 @@ def trigger_caravan_arrival(
     slots_limit = target_slots or shop.total_slots or 12
     interval = supply_interval_days or shop.supply_interval_days or 7
 
-    # 1. Ротация старых предметов (спецзаказы не трогаем)
+    # 1. Ротация старых предметов (спецзаказы и базовую полку не трогаем)
     current_inv = (
         db.query(models.ShopInventory)
         .options(selectinload(models.ShopInventory.item))
@@ -304,43 +611,73 @@ def trigger_caravan_arrival(
         .all()
     )
     for inv in current_inv:
-        if inv.custom_name and inv.custom_name.startswith("[Заказ:"):
+        if inv.is_base_shelf or is_order_row(inv):
             continue
         rarity = inv.item.rarity if inv.item else "Обычный"
-        if rarity == "Обычный":
-            db.delete(inv)
-        elif rarity == "Необычный" and random.random() < 0.5:
-            db.delete(inv)
-    db.flush()
+        survived = inv.caravans_survived or 0
+        if random.random() >= departure_chance(rarity, survived):
+            inv.caravans_survived = survived + 1
+            continue
+        if rarity in COLLECTOR_RARITIES:
+            item_name = inv.custom_name or inv.item.name
+            db.add(
+                models.ShopLog(
+                    shop_id=shop.id,
+                    date=curr,
+                    message=f"{item_name} выкуплен частным коллекционером / ушёл с караваном",
+                )
+            )
+        db.delete(inv)
+    sync_base_shelf(shop, db, reroll=True)
 
-    # 2. Подсчёт свободных слотов без учёта спецзаказов
-    non_order_filter = or_(
-        models.ShopInventory.custom_name.is_(None),
-        ~models.ShopInventory.custom_name.ilike("[Заказ:%"),
+    # 2. Подсчёт свободных слотов без учёта спецзаказов и базовой полки
+    random_slot_filters = (
+        or_(
+            models.ShopInventory.custom_name.is_(None),
+            ~models.ShopInventory.custom_name.ilike("[Заказ:%"),
+        ),
+        models.ShopInventory.is_base_shelf.is_(False),
     )
     occupied_count = (
         db.query(models.ShopInventory)
-        .filter(models.ShopInventory.shop_id == shop.id, non_order_filter)
+        .filter(models.ShopInventory.shop_id == shop.id, *random_slot_filters)
         .count()
     )
     slots_needed = max(0, slots_limit - occupied_count)
 
-    # 3. Фильтрация каталога по категориям и чёрному списку
+    # 3. Разрешённый пул лавки: все ограничения применяются до ролла редкости
     allowed_cats = shop.allowed_categories
-    blacklisted = shop.blacklisted_items or []
+    # Предметы базовой полки и так в наличии, случайные слоты они не занимают
+    excluded_ids = set(shop.blacklisted_items or []) | {
+        e["item_id"] for e in (shop.base_shelf or [])
+    }
 
     item_query = db.query(models.Item)
     if allowed_cats and isinstance(allowed_cats, list):
         item_query = item_query.filter(models.Item.category.in_(allowed_cats))
-    if blacklisted:
-        item_query = item_query.filter(models.Item.id.notin_(blacklisted))
+    if shop.whitelist:
+        item_query = item_query.filter(models.Item.id.in_(shop.whitelist))
+    if excluded_ids:
+        item_query = item_query.filter(models.Item.id.notin_(excluded_ids))
+    if shop.price_limit is not None:
+        item_query = item_query.filter(models.Item.base_price <= shop.price_limit)
 
-    all_items = item_query.all()
-    if not all_items:
-        fallback_query = db.query(models.Item)
-        if blacklisted:
-            fallback_query = fallback_query.filter(models.Item.id.notin_(blacklisted))
-        all_items = fallback_query.all()
+    # Дубль — это совпадение и предмета, и названия на витрине
+    on_shelf = {
+        (inv.item_id, inv.custom_name or inv.item.name)
+        for inv in db.query(models.ShopInventory)
+        .options(selectinload(models.ShopInventory.item))
+        .filter(models.ShopInventory.shop_id == shop.id)
+        if inv.item
+    }
+    # Ещё не выложенные варианты каждого предмета пула
+    catalog = item_query.all()
+    spells = load_spells(db)
+    free_variants = {
+        it.id: [v for v in template_variants(it, spells) if (it.id, v[0] or it.name) not in on_shelf]
+        for it in catalog
+    }
+    all_items = [it for it in catalog if free_variants[it.id]]
 
     # 4. Генерация предметов на свободные полки
     if all_items and slots_needed > 0:
@@ -364,49 +701,46 @@ def trigger_caravan_arrival(
             .filter(
                 models.ShopInventory.shop_id == shop.id,
                 models.Item.is_consumable.is_(True),
-                non_order_filter,
+                *random_slot_filters,
             )
             .count()
         )
         consumables_to_add = max(0, target_consumables_total - current_c_count)
 
-        remaining_inv = (
-            db.query(models.ShopInventory)
-            .filter(models.ShopInventory.shop_id == shop.id)
-            .all()
-        )
-        used_item_ids = {inv.item_id for inv in remaining_inv if inv.item_id}
+        weights = effective_rarity_weights(shop.rarity_weights)
 
         for i in range(slots_needed):
             want_consumable = i < consumables_to_add
-            target_dict = by_rarity_c if want_consumable else by_rarity_p
-            fallback_list = consumables if want_consumable else permanents
-
-            if not fallback_list:
-                target_dict = by_rarity_p if want_consumable else by_rarity_c
-                fallback_list = all_items
-
-            target_rarity = roll_rarity()
-            pool = (
-                target_dict.get(target_rarity)
-                or target_dict.get("Обычный")
-                or target_dict.get("Необычный")
-                or fallback_list
+            preferred, other = (
+                (by_rarity_c, by_rarity_p) if want_consumable else (by_rarity_p, by_rarity_c)
             )
 
-            if not want_consumable:
-                unique_pool = [it for it in pool if it.id not in used_item_ids]
-                if unique_pool:
-                    pool = unique_pool
+            # Выпавшая редкость и всё ниже неё: сначала нужный тип, затем другой
+            # Редкости с нулевым весом не подставляются и при понижении
+            rolled = RARITY_ORDER.index(roll_rarity(weights))
+            chain = [r for r in RARITY_ORDER[: rolled + 1][::-1] if r in weights]
+            pool = next(
+                (by[r] for by in (preferred, other) for r in chain if by.get(r)), None
+            )
+            if not pool and shop.whitelist:
+                # Узкая лавка: берём самую низкую из более редких в белом списке
+                pool = next(
+                    (by[r] for r in RARITY_ORDER if r in weights for by in (preferred, other) if by.get(r)),
+                    None,
+                )
+            if not pool:
+                continue  # в пуле только более редкие товары — слот остаётся пустым
 
             chosen = random.choice(pool)
-            used_item_ids.add(chosen.id)
             qty = random.randint(1, 3) if chosen.is_consumable else 1
 
             price_variance = random.uniform(0.9, 1.2)
             base_price = chosen.base_price * price_variance
             item_price = price_from_base(base_price, mult)
-            custom_name, custom_sub_category = resolve_template_item(chosen)
+            variants = free_variants[chosen.id]
+            custom_name, custom_sub_category = variants.pop(random.randrange(len(variants)))
+            if not variants:
+                pool.remove(chosen)
 
             db.add(
                 models.ShopInventory(
@@ -422,12 +756,18 @@ def trigger_caravan_arrival(
             )
 
     # 5. Сдвиг даты каравана и запись в журнал
+    db.flush()
+    filled = (
+        db.query(models.ShopInventory)
+        .filter(models.ShopInventory.shop_id == shop.id, *random_slot_filters)
+        .count()
+    )
     shop.next_supply_date = curr + timedelta(days=interval)
     db.add(
         models.ShopLog(
             shop_id=shop.id,
             date=curr,
-            message=f"🐫 Прибыл караван! Витрина укомплектована до {slots_limit} слотов.",
+            message=f"🐫 Прибыл караван! Занято случайных слотов: {filled} из {slots_limit}.",
         )
     )
 
@@ -467,6 +807,7 @@ def simulate_npc_purchases(shop: models.Shop, db: Session) -> None:
 
     if target.quantity <= 0:
         db.delete(target)
+        sync_base_shelf(shop, db)
     db.flush()
 
 

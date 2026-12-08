@@ -319,6 +319,22 @@ class GenerationParams(BaseModel):
     damage_immunities: Optional[List[str]] = None
     damage_resistances: Optional[List[str]] = None
     treasure: Optional[List[str]] = None
+    # Исключения: монстр отсеивается, если у него есть любое из значений
+    exclude_types: Optional[List[str]] = None
+    exclude_sources: Optional[List[str]] = None
+    exclude_damage_tags: Optional[List[str]] = None
+    exclude_misc_tags: Optional[List[str]] = None
+    exclude_sizes: Optional[List[str]] = None
+    exclude_creature_tags: Optional[List[str]] = None
+    exclude_conditions: Optional[List[str]] = None
+    exclude_saves: Optional[List[str]] = None
+    exclude_action_tags: Optional[List[str]] = None
+    exclude_trait_tags: Optional[List[str]] = None
+    exclude_sense_tags: Optional[List[str]] = None
+    exclude_movement_tags: Optional[List[str]] = None
+    exclude_damage_immunities: Optional[List[str]] = None
+    exclude_damage_resistances: Optional[List[str]] = None
+    exclude_treasure: Optional[List[str]] = None
     has_lair: Optional[bool] = None
     has_bonus_action: Optional[bool] = None
     has_reaction: Optional[bool] = None

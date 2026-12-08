@@ -17,6 +17,7 @@ ITEM_TAXONOMY: Dict[str, List[str]] = {
         "Кольчужный доспех", "Наборный доспех", "Латы",
     ],
     "Щит": [],
+    "Боеприпасы": [],
     "Зелья": [],
     "Свитки": [],
     "Чудесные предметы": [],
@@ -33,6 +34,69 @@ MAX_PRICE = 1_000_000
 MAX_PRICE_MULTIPLIER = 100.0
 MAX_QUANTITY = 10_000
 MAX_DELIVERY_DAYS = 3650
+MAX_ORDER_SPEED_MULTIPLIER = 10.0
+MAX_RARITY_WEIGHT = 1_000_000
+
+
+# Каноническое русское название школы → английское название и код 5e.tools
+SPELL_SCHOOLS: Dict[str, tuple] = {
+    "Воплощение": ("evocation", "v"),
+    "Вызов": ("conjuration", "c"),
+    "Иллюзия": ("illusion", "i"),
+    "Некромантия": ("necromancy", "n"),
+    "Ограждение": ("abjuration", "a"),
+    "Очарование": ("enchantment", "e"),
+    "Преобразование": ("transmutation", "t"),
+    "Прорицание": ("divination", "d"),
+}
+_SCHOOL_ALIASES = {
+    alias: school
+    for school, aliases in SPELL_SCHOOLS.items()
+    for alias in (school.lower(), *aliases)
+}
+
+
+def normalize_school(value: Optional[str]) -> Optional[str]:
+    """Приводит школу к русскому названию; незнакомое значение оставляет как есть."""
+    text = (value or "").strip()
+    if not text:
+        return None
+    return _SCHOOL_ALIASES.get(text.lower(), text)
+
+
+class SpellCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    level: int = Field(ge=0, le=9)
+    school: Optional[str] = None
+    casting_time: Optional[str] = None
+    range: Optional[str] = None
+    components: Optional[str] = None
+    duration: Optional[str] = None
+    description: Optional[str] = None
+    source_url: Optional[str] = None
+
+    @field_validator(
+        "name", "school", "casting_time", "range", "components", "duration", "description",
+        "source_url", mode="before",
+    )
+    @classmethod
+    def clean_text(cls, v):
+        if not isinstance(v, str):
+            return v
+        if "\x00" in v:
+            raise ValueError("Недопустимый символ NUL в строке")
+        return v.strip() or None
+
+    @field_validator("school")
+    @classmethod
+    def canonical_school(cls, v: Optional[str]) -> Optional[str]:
+        return normalize_school(v)
+
+
+class SpellOut(SpellCreate):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
 
 
 class ItemCreate(BaseModel):
@@ -44,6 +108,25 @@ class ItemCreate(BaseModel):
     is_consumable: bool = False
     base_price: int = Field(default=50, ge=1, le=MAX_PRICE)
     is_template: bool = False
+    is_enspelled: bool = False
+    enspelled_schools: Optional[List[str]] = None
+    enspelled_levels: Optional[List[int]] = None
+
+    @field_validator("enspelled_schools")
+    @classmethod
+    def validate_schools(cls, v: Optional[List[str]]) -> Optional[List[str]]:
+        schools = list(dict.fromkeys(filter(None, map(normalize_school, v or []))))
+        unknown = [s for s in schools if s not in SPELL_SCHOOLS]
+        if unknown:
+            raise ValueError(f"Неизвестные школы: {unknown}")
+        return schools or None
+
+    @field_validator("enspelled_levels")
+    @classmethod
+    def validate_levels(cls, v: Optional[List[int]]) -> Optional[List[int]]:
+        if any(not 0 <= level <= 9 for level in v or []):
+            raise ValueError("Круг заклинания должен быть от 0 до 9")
+        return sorted(set(v or [])) or None
 
     @field_validator("name", "source_url")
     @classmethod
@@ -105,6 +188,9 @@ class ItemUpdatePayload(BaseModel):
     base_price: Optional[int] = Field(default=None, ge=1, le=MAX_PRICE)
     is_consumable: Optional[bool] = None
     is_template: Optional[bool] = None
+    is_enspelled: Optional[bool] = None
+    enspelled_schools: Optional[List[str]] = None
+    enspelled_levels: Optional[List[int]] = None
 
     @field_validator("category")
     @classmethod
@@ -132,7 +218,21 @@ def merge_item_update(current: object, payload: ItemUpdatePayload) -> ItemCreate
     return ItemCreate.model_validate(data)
 
 
-class ShopCreate(BaseModel):
+class BaseShelfEntry(BaseModel):
+    item_id: int
+    min_qty: int = Field(default=1, ge=1, le=MAX_QUANTITY)
+    max_qty: int = Field(default=1, ge=1, le=MAX_QUANTITY)
+
+    @model_validator(mode="after")
+    def validate_range(self):
+        if self.max_qty < self.min_qty:
+            raise ValueError("Максимум базовой полки меньше минимума")
+        return self
+
+
+class ShopSettings(BaseModel):
+    """Все настраиваемые параметры лавки: общие для создания и редактирования."""
+
     model_config = ConfigDict(extra="ignore")
 
     name: str
@@ -141,11 +241,43 @@ class ShopCreate(BaseModel):
     price_multiplier: float = Field(
         default=1.0, ge=0.1, le=MAX_PRICE_MULTIPLIER, allow_inf_nan=False
     )
-    start_date: Optional[date] = None
     supply_interval_days: int = Field(default=7, ge=1, le=365)
     consumable_ratio: int = Field(default=30, ge=0, le=100)
     allowed_categories: Optional[List[str]] = None
     blacklisted_items: List[int] = Field(default_factory=list)
+    base_shelf: List[BaseShelfEntry] = Field(default_factory=list, max_length=100)
+    whitelist: List[int] = Field(default_factory=list, max_length=1000)
+    price_limit: Optional[float] = Field(default=None, ge=0, le=MAX_PRICE, allow_inf_nan=False)
+    order_speed_multiplier: float = Field(
+        default=1.0, ge=0.1, le=MAX_ORDER_SPEED_MULTIPLIER, allow_inf_nan=False
+    )
+    rarity_weights: Optional[Dict[str, float]] = None
+
+    @field_validator("rarity_weights")
+    @classmethod
+    def valid_rarity_weights(cls, v: Optional[Dict[str, float]]) -> Optional[Dict[str, float]]:
+        for rarity, weight in (v or {}).items():
+            if rarity not in ALLOWED_RARITIES:
+                raise ValueError(f"Неизвестная редкость '{rarity}'. Разрешены: {ALLOWED_RARITIES}")
+            if not 0 <= weight <= MAX_RARITY_WEIGHT:
+                raise ValueError(f"Вес редкости должен быть от 0 до {MAX_RARITY_WEIGHT}")
+        return v
+
+    @field_validator("base_shelf")
+    @classmethod
+    def unique_base_shelf(cls, v: List[BaseShelfEntry]) -> List[BaseShelfEntry]:
+        if len({entry.item_id for entry in v}) != len(v):
+            raise ValueError("Предмет указан на базовой полке дважды")
+        return v
+
+    @field_validator("whitelist")
+    @classmethod
+    def unique_whitelist(cls, v: List[int]) -> List[int]:
+        return list(dict.fromkeys(v))
+
+
+class ShopCreate(ShopSettings):
+    start_date: Optional[date] = None
 
 
 class ShopUpdatePrice(BaseModel):

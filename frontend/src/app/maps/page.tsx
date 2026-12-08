@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import MapCreateModal from "@/components/maps/MapCreateModal";
 import MapWorkspace from "@/components/maps/MapWorkspace";
+import TransferButtons from "@/components/TransferButtons";
 import { deleteMap, fetchMap, fetchMaps } from "@/lib/mapApi";
 import type { HexMapDetail, HexMapSummary } from "@/types/maps";
 
@@ -39,6 +40,16 @@ export default function MapsPage() {
       cancelled = true;
     };
   }, [open]);
+
+  const reloadList = async () => {
+    try {
+      const list = await fetchMaps();
+      setMaps(list);
+      if (currentId === null && list.length > 0) void open(list[0].id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Ошибка загрузки");
+    }
+  };
 
   const remove = async () => {
     if (!current || !window.confirm(`Удалить карту «${current.name}»?`)) return;
@@ -80,6 +91,7 @@ export default function MapsPage() {
           <Plus className="w-4 h-4" />
           Новая карта
         </button>
+        <TransferButtons kind="maps" onImported={() => void reloadList()} />
         {current && (
           <button
             type="button"

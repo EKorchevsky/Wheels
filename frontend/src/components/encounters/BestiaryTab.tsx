@@ -4,6 +4,7 @@ import { formatSourceTooltip } from "@/lib/dndSources";
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight, Plus, Trash2, Upload } from "lucide-react";
 import { importMonsters } from "@/lib/encounterApi";
+import TransferButtons from "@/components/TransferButtons";
 import { ExtendedFilters, ImportResult, MonsterQuery, MonsterSortBy } from "@/types/encounters";
 import StatblockModal from "./StatblockModal";
 import CreateMonsterModal from "./CreateMonsterModal";
@@ -221,7 +222,8 @@ export default function BestiaryTab({
   return (
     <div className="space-y-4">
       <ImportPanel onImported={onImported} />
-      <div className="flex justify-end">
+      <div className="flex flex-wrap justify-end gap-2">
+        <TransferButtons kind="monsters" onImported={onImported} />
         <button type="button" onClick={() => setCreateOpen(true)} className={BTN_PRIMARY}>
           <Plus className="w-4 h-4" /> Добавить монстра
         </button>

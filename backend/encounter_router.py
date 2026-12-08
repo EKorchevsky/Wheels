@@ -39,6 +39,14 @@ def invalidate_monster_filters() -> None:
 MONSTERS = ["Monsters"]
 ENCOUNTERS = ["Encounters"]
 
+_DIFFICULTY_RU = {
+    "none": "Нулевая",
+    "low": "Низкая",
+    "moderate": "Средняя",
+    "high": "Высокая",
+    "beyond_high": "Выше высокой",
+}
+
 
 # -------------------------------------------------------------------------
 # Вспомогательные функции
@@ -108,6 +116,7 @@ def _entry_out(entry: models.EncounterEntry, table: models.EncounterTable) -> di
         [(m.monster, m.count_formula, m.in_lair) for m in entry.monsters],
         table.party_size,
         services.table_level(table),
+        entry.target_difficulty,
     )
     warnings = list(result["warnings"])
     if not entry.is_empty and not entry.monsters:
@@ -116,7 +125,8 @@ def _entry_out(entry: models.EncounterEntry, table: models.EncounterTable) -> di
         warnings.append("Строка помечена пустой, но содержит монстров")
     target, average = entry.target_difficulty, result["difficulty"]["avg"]
     if target and entry.monsters and average != target:
-        warnings.append(f"Средняя сложность ({average}) не совпадает с целевой ({target})")
+        warnings.append(f"{_DIFFICULTY_RU.get(average, average)} сложность ({average}) "
+            f"не совпадает с целевой ({target})")
 
     fields = (
         "id", "table_id", "roll_min", "roll_max", "title", "is_empty", "is_locked",
@@ -221,13 +231,36 @@ def import_monsters(files: List[UploadFile] = File(...), db: Session = Depends(g
 def _json_contains(column, value: str):
     """Поиск строки в JSON-массиве; одинаково работает на PostgreSQL и SQLite."""
     escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return cast(column, String).like(f'%"{escaped}"%', escape="\\")
+    return func.coalesce(cast(column, String), "").like(f'%"{escaped}"%', escape="\\")
 
 
 def _json_prefix(column, prefix: str):
     """Элемент JSON-массива, начинающийся с prefix."""
     escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return cast(column, String).like(f'%"{escaped}%', escape="\\")
+    return func.coalesce(cast(column, String), "").like(f'%"{escaped}%', escape="\\")
+
+
+def _environment_clauses(values: Optional[List[str]]) -> list:
+    # Биомы вроде «planar, air» содержат запятую — по ней не режем, только повторяющиеся параметры
+    envs = [n for e in (values or []) if (n := services.normalize_environment(e))]
+    clauses = []
+    for env in dict.fromkeys(envs):
+        clauses.append(_json_contains(models.Monster.environment, env))
+        if "," not in env:
+            # «planar» отбирает все «planar, *»
+            clauses.append(_json_prefix(models.Monster.environment, f"{env}, "))
+    return clauses
+
+
+def _tag_clauses(tags: List[str]) -> list:
+    return [
+        cond
+        for t in tags
+        for cond in (
+            _json_contains(models.Monster.creature_tags, t),
+            *[_json_contains(models.Monster.combat_tags[key], t) for key in data.FILTERABLE_TAG_KEYS],
+        )
+    ]
 
 
 def _split(values: Optional[List[str]]) -> Optional[List[str]]:
@@ -291,6 +324,22 @@ def list_monsters(
     has_bonus_action: Optional[bool] = None,
     has_reaction: Optional[bool] = None,
     has_telepathy: Optional[bool] = None,
+    exclude_types: Optional[List[str]] = Query(None),
+    exclude_environments: Optional[List[str]] = Query(None),
+    exclude_sources: Optional[List[str]] = Query(None),
+    exclude_tags: Optional[List[str]] = Query(None),
+    exclude_sizes: Optional[List[str]] = Query(None),
+    exclude_creature_tags: Optional[List[str]] = Query(None),
+    exclude_conditions: Optional[List[str]] = Query(None),
+    exclude_saves: Optional[List[str]] = Query(None),
+    exclude_action_tags: Optional[List[str]] = Query(None),
+    exclude_trait_tags: Optional[List[str]] = Query(None),
+    exclude_misc_tags: Optional[List[str]] = Query(None),
+    exclude_sense_tags: Optional[List[str]] = Query(None),
+    exclude_movement_tags: Optional[List[str]] = Query(None),
+    exclude_damage_immunities: Optional[List[str]] = Query(None),
+    exclude_damage_resistances: Optional[List[str]] = Query(None),
+    exclude_treasure: Optional[List[str]] = Query(None),
     deduplicate: bool = True,
     is_named_npc: Optional[bool] = None,
     sort_by: Literal["name", "cr", "type", "size"] = "name",
@@ -308,15 +357,14 @@ def list_monsters(
     # Внутри одного фильтра — ИЛИ, между фильтрами — И. Источник отбирается в SQL до дедупликации
     if types := _split(creature_type):
         query = query.filter(Monster.creature_type.in_([t.lower() for t in types]))
-    # Биомы вроде «planar, air» содержат запятую — по ней не режем, только повторяющиеся параметры
-    if envs := [n for e in (environment or []) if (n := services.normalize_environment(e))]:
-        env_clauses = []
-        for env in dict.fromkeys(envs):
-            env_clauses.append(_json_contains(Monster.environment, env))
-            if "," not in env:
-                # «planar» отбирает все «planar, *»
-                env_clauses.append(_json_prefix(Monster.environment, f"{env}, "))
+    if env_clauses := _environment_clauses(environment):
         query = query.filter(or_(*env_clauses))
+    if excluded := _split(exclude_types):
+        query = query.filter(Monster.creature_type.notin_([t.lower() for t in excluded]))
+    if env_clauses := _environment_clauses(exclude_environments):
+        query = query.filter(~or_(*env_clauses))
+    if excluded := _split(exclude_sources):
+        query = query.filter(Monster.source.notin_(excluded))
     if sources := _split(source):
         query = query.filter(Monster.source.in_(sources))
     for column, flag in (
@@ -333,16 +381,9 @@ def list_monsters(
         for letter in letters:
             query = query.filter(_json_contains(Monster.alignment, letter))
     if tags := _split(tag):
-        query = query.filter(
-            or_(*[
-                cond
-                for t in tags
-                for cond in (
-                    _json_contains(Monster.creature_tags, t),
-                    *[_json_contains(Monster.combat_tags[key], t) for key in data.FILTERABLE_TAG_KEYS],
-                )
-            ])
-        )
+        query = query.filter(or_(*_tag_clauses(tags)))
+    if excluded := _split(exclude_tags):
+        query = query.filter(~or_(*_tag_clauses(excluded)))
 
     extended = SimpleNamespace(
         sizes=_split(sizes), creature_tags=_split(creature_tags), conditions=_split(conditions),
@@ -352,6 +393,15 @@ def list_monsters(
         damage_resistances=_split(damage_resistances), treasure=_split(treasure),
         has_lair=has_lair, has_bonus_action=has_bonus_action,
         has_reaction=has_reaction, has_telepathy=has_telepathy,
+        exclude_sizes=_split(exclude_sizes), exclude_creature_tags=_split(exclude_creature_tags),
+        exclude_conditions=_split(exclude_conditions), exclude_saves=_split(exclude_saves),
+        exclude_action_tags=_split(exclude_action_tags),
+        exclude_trait_tags=_split(exclude_trait_tags), exclude_misc_tags=_split(exclude_misc_tags),
+        exclude_sense_tags=_split(exclude_sense_tags),
+        exclude_movement_tags=_split(exclude_movement_tags),
+        exclude_damage_immunities=_split(exclude_damage_immunities),
+        exclude_damage_resistances=_split(exclude_damage_resistances),
+        exclude_treasure=_split(exclude_treasure),
     )
     ordered = query.order_by(Monster.name, Monster.id)
     use_extended = services.has_extended_filters(extended)
@@ -465,26 +515,39 @@ def get_monster(monster_id: int, db: Session = Depends(get_db)):
 
 
 @router.delete("/monsters/{monster_id}", tags=MONSTERS)
-def delete_monster(monster_id: int, db: Session = Depends(get_db)):
+def delete_monster(monster_id: int, force: bool = False, db: Session = Depends(get_db)):
+    """Без force отказывает (409), если монстр стоит в таблицах; с force убирает его из строк."""
     monster = _get_monster(db, monster_id)
-    used = (
-        db.query(models.EncounterEntryMonster.id)
-        .filter(models.EncounterEntryMonster.monster_id == monster_id)
-        .count()
+    links = db.query(models.EncounterEntryMonster).filter(
+        models.EncounterEntryMonster.monster_id == monster_id
     )
-    if used:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Монстр используется в слотах таблиц ({used}); сначала уберите его оттуда",
+    if not force:
+        tables = (
+            db.query(models.EncounterTable.id, models.EncounterTable.name)
+            .join(models.EncounterEntry)
+            .join(models.EncounterEntryMonster)
+            .filter(models.EncounterEntryMonster.monster_id == monster_id)
+            .distinct()
+            .order_by(models.EncounterTable.name, models.EncounterTable.id)
+            .all()
         )
-    db.delete(monster)
+        if tables:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": "Монстр используется в таблицах энкаунтеров",
+                    "tables": [t.name for t in tables],
+                },
+            )
     try:
+        links.delete(synchronize_session=False)
+        db.delete(monster)
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="Монстр используется и не может быть удалён")
     invalidate_monster_filters()
-    return {"ok": True}
+    return {"deleted": True}
 
 
 # -------------------------------------------------------------------------

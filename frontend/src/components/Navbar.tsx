@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { Store, Database, Swords, Map } from "lucide-react";
+import { Store, Database, Swords, Map, Sparkles } from "lucide-react";
 
 export default function Navbar() {
   const pathname = usePathname();
@@ -57,6 +57,17 @@ export default function Navbar() {
           >
             <Database className="w-4 h-4" />
             Каталог предметов
+          </Link>
+          <Link
+            href="/spells"
+            className={`px-3 py-1.5 rounded-lg flex items-center gap-2 transition ${
+              pathname === "/spells"
+                ? "bg-zinc-800 text-white font-medium"
+                : "text-zinc-400 hover:text-zinc-200"
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+            Заклинания
           </Link>
         </div>
       </div>

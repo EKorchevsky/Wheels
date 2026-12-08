@@ -174,7 +174,11 @@ def upsert_cell(
             raise HTTPException(status_code=404, detail="Таблица энкаунтеров не найдена")
 
     cell = _find_cell(db, map_id, scale, q, r)
-    is_empty = data["discovery_status"] == "unknown" and all(data[f] is None for f in EDITABLE_FIELDS)
+    is_empty = (
+        data["discovery_status"] == "unknown"
+        and not data["has_road"]
+        and all(data[f] is None for f in EDITABLE_FIELDS)
+    )
     if is_empty:
         if cell:
             db.delete(cell)

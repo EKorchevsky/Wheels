@@ -15,6 +15,7 @@ import {
   updateEntry,
   updateTable,
 } from "@/lib/encounterApi";
+import TransferButtons from "@/components/TransferButtons";
 import {
   EntryOut,
   GenerationParams,
@@ -725,6 +726,16 @@ export default function EncounterTableTab({ bestiaryVersion }: { bestiaryVersion
         <button type="button" onClick={() => setCreating(!creating)} aria-expanded={creating} className={`${BTN} w-full`}>
           <Plus className="w-4 h-4" /> Новая таблица
         </button>
+        <TransferButtons
+          kind="tables"
+          onImported={() =>
+            lock.run(async () => {
+              const list = await fetchTables();
+              setTables(list);
+              setActiveId((prev) => prev ?? list[0]?.id ?? null);
+            }, setError)
+          }
+        />
         {creating && (
           <div className={CARD}>
             <TableForm

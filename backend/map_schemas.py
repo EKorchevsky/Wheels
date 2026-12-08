@@ -27,19 +27,29 @@ class PaceConfig(BaseModel):
     perception_mod: int = Field(0, ge=-50, le=50)
     navigation_mod: int = Field(0, ge=-50, le=50)
     can_forage: bool = False
+    navigation_mode: Literal["normal", "advantage", "disadvantage"] = "normal"
+    wandering_mode: Literal["normal", "advantage", "disadvantage"] = "normal"
+    encounter_mode: Literal["normal", "advantage", "disadvantage"] = "normal"
 
 
 def _default_paces() -> Dict[str, PaceConfig]:
     return {
-        "fast": PaceConfig(label="Быстрый", miles_per_watch=4, perception_mod=-5, navigation_mod=-2, can_forage=False),
-        "normal": PaceConfig(label="Обычный", miles_per_watch=3, perception_mod=0, navigation_mod=0, can_forage=False),
-        "slow": PaceConfig(label="Медленный", miles_per_watch=2, perception_mod=0, navigation_mod=2, can_forage=True),
-        "explore": PaceConfig(label="Исследование", miles_per_watch=1, perception_mod=0, navigation_mod=0, can_forage=True),
+        "fast": PaceConfig(label="Быстрый", miles_per_watch=18, perception_mod=-5, navigation_mod=-5, can_forage=False),
+        "normal": PaceConfig(label="Обычный", miles_per_watch=12, perception_mod=0, navigation_mod=0, can_forage=False),
+        "slow": PaceConfig(
+            label="Медленный", miles_per_watch=9, navigation_mode="advantage", wandering_mode="disadvantage", can_forage=True
+        ),
+        "explore": PaceConfig(
+            label="Исследование", miles_per_watch=6, navigation_mode="advantage", encounter_mode="advantage", can_forage=True
+        ),
     }
 
 
 class EncounterCheckConfig(BaseModel):
     dice: DiceStr = Field("1d12", max_length=30)
+    dice_by_danger: Dict[str, DiceStr] = Field(
+        default_factory=lambda: {"safe": "1d12", "borderland": "1d12", "dangerous": "1d12", "deadly": "1d12"}
+    )
     wandering_rolls_by_danger: Dict[str, List[int]] = Field(
         default_factory=lambda: {"safe": [], "borderland": [1], "dangerous": [1, 2], "deadly": [1, 2, 3]}
     )
@@ -103,15 +113,28 @@ class WanderingDetailsConfig(BaseModel):
     )
 
 
+CellScale = Literal["24m", "12m", "6m"]
+ALL_SCALES: List[CellScale] = ["24m", "12m", "6m"]
+
+
 class RulesetConfig(BaseModel):
+    # Порог зума между слоями 24m и 12m (map.zoom_threshold остаётся порогом 12m/6m)
+    zoom_threshold_12m: float = Field(0.75, gt=0, le=50)
     watches_per_day: int = Field(6, ge=1, le=48)
     hours_per_watch: int = Field(4, ge=1, le=24)
     ration_watch: int = Field(6, ge=1, le=48)
+    visible_scales: List[CellScale] = Field(default_factory=lambda: list(ALL_SCALES))
     encounter_check: EncounterCheckConfig = Field(default_factory=EncounterCheckConfig)
     paces: Dict[str, PaceConfig] = Field(default_factory=_default_paces)
     hex_travel: HexTravelConfig = Field(default_factory=HexTravelConfig)
     navigation: NavigationConfig = Field(default_factory=NavigationConfig)
     wandering_details: WanderingDetailsConfig = Field(default_factory=WanderingDetailsConfig)
+
+    @field_validator("visible_scales")
+    @classmethod
+    def _normalize_scales(cls, v):
+        # Без дублей, в порядке от крупного к мелкому; пустой список -> все слои
+        return [s for s in ALL_SCALES if s in v] or list(ALL_SCALES)
 
 
 class WatchTick(BaseModel):
@@ -130,11 +153,22 @@ class StandingOrder(BaseModel):
     default_action: str = Field("", max_length=300)
 
 
+class WatchLogEntry(BaseModel):
+    id: str = Field(..., max_length=64)
+    day: int = Field(0, ge=0, le=100000)
+    watch: int = Field(1, ge=1, le=48)
+    summary: str = Field("", max_length=1000)
+
+
 class WatchState(BaseModel):
     current_watch: int = Field(1, ge=1, le=48)
     progress_miles: float = Field(0, ge=0, le=100000)
+    target_hex_id: Optional[str] = Field(None, max_length=40)  # "12m:q:r"
+    travel_watches_today: int = Field(0, ge=0, le=1000)
+    weather: Optional[str] = Field(None, max_length=300)
     ticks: List[WatchTick] = Field(default_factory=list)
     standing_orders: List[StandingOrder] = Field(default_factory=list)
+    log: List[WatchLogEntry] = Field(default_factory=list, max_length=30)
 
 
 class MapCreate(GridParams):
@@ -150,6 +184,7 @@ class MapUpdate(BaseModel):
     offset_x: Optional[float] = Field(None, ge=-100000, le=100000)
     offset_y: Optional[float] = Field(None, ge=-100000, le=100000)
     zoom_threshold: Optional[float] = Field(None, gt=0, le=50)
+    travel_day: Optional[int] = Field(None, ge=0, le=100000)
     ruleset_config: Optional[RulesetConfig] = None
     watch_state: Optional[WatchState] = None
 
@@ -170,9 +205,9 @@ class HexCellOut(BaseModel):
     discovery_status: str = "unknown"
     notes_public: Optional[str] = None
     notes_dm: Optional[str] = None
+    has_road: bool = False
 
 
-CellScale = Literal["12m", "6m"]
 DiscoveryStatus = Literal["unknown", "rumored", "explored", "cleared"]
 DangerLevel = Literal["safe", "borderland", "dangerous", "deadly"]
 
@@ -186,6 +221,7 @@ class HexCellUpsert(BaseModel):
     discovery_status: DiscoveryStatus = "unknown"
     notes_public: Optional[str] = Field(None, max_length=20000)
     notes_dm: Optional[str] = Field(None, max_length=20000)
+    has_road: bool = False
 
 
 class MapOut(GridParams):
