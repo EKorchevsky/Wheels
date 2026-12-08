@@ -12,6 +12,11 @@ export function radius6(hexRadius12: number): number {
   return hexRadius12 / 2;
 }
 
+/** Радиус 24-мильного гекса: вдвое больше радиуса 12-мильного. */
+export function radius24(hexRadius12: number): number {
+  return hexRadius12 * 2;
+}
+
 /** Центр гекса (q, r) с радиусом `radius` в мировых координатах карты. */
 export function axialToPixel(
   q: number,
@@ -84,6 +89,22 @@ export function getParent12mHex(
 ): { q: number; r: number } {
   const c = axialToPixel(q6, r6, orientation, radius6(hexRadiusPx), offsetX, offsetY);
   return pixelToAxial(c.x, c.y, orientation, hexRadiusPx, offsetX, offsetY);
+}
+
+/** Родительский 24-мильный гекс 12m- или 6m-гекса — через его центр. */
+export function getParent24mHex(
+  scale: "24m" | "12m" | "6m",
+  q: number,
+  r: number,
+  orientation: Orientation,
+  hexRadiusPx: number,
+  offsetX: number,
+  offsetY: number,
+): { q: number; r: number } {
+  if (scale === "24m") return { q, r };
+  const rad = scale === "12m" ? hexRadiusPx : radius6(hexRadiusPx);
+  const c = axialToPixel(q, r, orientation, rad, offsetX, offsetY);
+  return pixelToAxial(c.x, c.y, orientation, radius24(hexRadiusPx), offsetX, offsetY);
 }
 
 /** Расстояние между гексами в осевых координатах (в гексах). */

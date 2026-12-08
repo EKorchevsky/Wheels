@@ -116,7 +116,7 @@ export default function HexcrawlSettingsModal({ ruleset, watchState, onClose, on
     setBusy(true);
     setError(null);
     try {
-      const state = { ...ws, current_watch: Math.min(Math.max(1, ws.current_watch), rs.watches_per_day) };
+      const state = { ...ws, current_watch: Math.min(Math.max(1, ws.current_watch), rs.watches_per_day + 1, 48) };
       await onSave(rs, state);
       onClose();
     } catch (e) {
@@ -164,6 +164,10 @@ export default function HexcrawlSettingsModal({ ruleset, watchState, onClose, on
           {tab === "watch" && (
             <>
               <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+                <label className={labelCls}>
+                  Порог зума 24m → 12m
+                  <NumInput step={0.05} value={rs.zoom_threshold_12m} onChange={(v) => patch({ zoom_threshold_12m: Math.max(0.01, v ?? 0.75) })} />
+                </label>
                 <label className={labelCls}>
                   Часов в вахте
                   <NumInput value={rs.hours_per_watch} onChange={(v) => patch({ hours_per_watch: Math.max(1, v ?? 1) })} />
@@ -226,6 +230,23 @@ export default function HexcrawlSettingsModal({ ruleset, watchState, onClose, on
                 Кость проверки столкновения
                 <input value={ec.dice} onChange={(e) => patch({ encounter_check: { ...ec, dice: e.target.value } })} className={inputCls} />
               </label>
+              <div>
+                <h3 className="text-sm text-zinc-300 mb-2">Куб проверки по уровню опасности</h3>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  {(Object.keys(DANGER_LABELS) as DangerLevel[]).map((d) => (
+                    <label key={d} className={labelCls}>
+                      {d}
+                      <input
+                        value={ec.dice_by_danger[d]}
+                        onChange={(e) =>
+                          patch({ encounter_check: { ...ec, dice_by_danger: { ...ec.dice_by_danger, [d]: e.target.value } } })
+                        }
+                        className={inputCls}
+                      />
+                    </label>
+                  ))}
+                </div>
+              </div>
               <div>
                 <h3 className="text-sm text-zinc-300 mb-2">Грани бродячей встречи по уровню опасности</h3>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

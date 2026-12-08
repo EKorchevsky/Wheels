@@ -3,7 +3,12 @@
 import React, { useState } from "react";
 import { Ruler, Save } from "lucide-react";
 import { radiusFromRuler, type Point } from "@/lib/hexMath";
-import type { GridParams, Orientation } from "@/types/maps";
+import { ALL_SCALES, normalizeScales } from "@/lib/hexcrawlDefaults";
+import type { GridParams, HexcrawlRulesetConfig, HexScale, Orientation } from "@/types/maps";
+
+export type LayerSettings = Pick<HexcrawlRulesetConfig, "zoom_threshold_12m" | "visible_scales">;
+
+const SCALE_LABELS: Record<HexScale, string> = { "24m": "24 миль", "12m": "12 миль", "6m": "6 миль" };
 
 interface Props {
   grid: GridParams;
@@ -11,6 +16,10 @@ interface Props {
   saving: boolean;
   onChange: (patch: Partial<GridParams>) => void;
   onSave: () => void;
+  layers: LayerSettings;
+  onLayersChange: (patch: Partial<LayerSettings>) => void;
+  /** Текущий зум холста (null, пока холст не измерен) */
+  zoom: number | null;
   rulerMode: boolean;
   onToggleRuler: () => void;
   rulerA: Point | null;
@@ -50,12 +59,44 @@ function NumField({
   );
 }
 
+function ThresholdField({
+  label,
+  value,
+  zoom,
+  onChange,
+}: {
+  label: string;
+  value: number;
+  zoom: number | null;
+  onChange: (v: number) => void;
+}) {
+  const apply = (v: number) => onChange(Math.min(50, Math.max(0.05, v)));
+  return (
+    <div className="flex flex-col justify-between gap-1">
+      <NumField label={label} value={value} step={0.05} onChange={apply} />
+      <button
+        type="button"
+        disabled={zoom === null}
+        onClick={() => {
+          if (zoom !== null) apply(Math.round(zoom * 100) / 100);
+        }}
+        className="w-full px-2 py-1 rounded-lg text-[11px] bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer disabled:text-zinc-500 disabled:cursor-not-allowed"
+      >
+        Взять текущий зум
+      </button>
+    </div>
+  );
+}
+
 export default function GridCalibrationPanel({
   grid,
   dirty,
   saving,
   onChange,
   onSave,
+  layers,
+  onLayersChange,
+  zoom,
   rulerMode,
   onToggleRuler,
   rulerA,
@@ -83,10 +124,53 @@ export default function GridCalibrationPanel({
       </label>
       <div className="grid grid-cols-2 gap-2">
         <NumField label="Радиус 12 миль, px" value={grid.hex_radius_px} step={0.5} onChange={(v) => onChange({ hex_radius_px: Math.max(2, v) })} />
-        <NumField label="Порог зума 6 миль" value={grid.zoom_threshold} step={0.05} onChange={(v) => onChange({ zoom_threshold: Math.max(0.05, v) })} />
         <NumField label="Смещение X, px" value={grid.offset_x} step={1} onChange={(v) => onChange({ offset_x: v })} />
         <NumField label="Смещение Y, px" value={grid.offset_y} step={1} onChange={(v) => onChange({ offset_y: v })} />
       </div>
+      <div className="grid grid-cols-2 gap-2">
+        <ThresholdField
+          label="Порог зума 24м → 12м"
+          value={layers.zoom_threshold_12m}
+          zoom={zoom}
+          onChange={(v) => onLayersChange({ zoom_threshold_12m: v })}
+        />
+        <ThresholdField
+          label="Порог зума 12м → 6м"
+          value={grid.zoom_threshold}
+          zoom={zoom}
+          onChange={(v) => onChange({ zoom_threshold: v })}
+        />
+      </div>
+      <fieldset className="space-y-1">
+        <legend className="text-xs text-zinc-400 mb-1">Видимые масштабы</legend>
+        <div className="flex gap-1">
+          {ALL_SCALES.map((s) => {
+            const on = layers.visible_scales.includes(s);
+            const last = on && layers.visible_scales.length === 1;
+            return (
+              <button
+                key={s}
+                type="button"
+                aria-pressed={on}
+                disabled={last}
+                title={last ? "Хотя бы один слой должен остаться" : undefined}
+                onClick={() =>
+                  onLayersChange({
+                    visible_scales: normalizeScales(
+                      on ? layers.visible_scales.filter((x) => x !== s) : [...layers.visible_scales, s],
+                    ),
+                  })
+                }
+                className={`flex-1 px-2 py-1 rounded-lg text-xs border cursor-pointer disabled:cursor-not-allowed ${
+                  on ? "bg-sky-600 border-sky-500 text-white" : "bg-zinc-800 border-zinc-700 text-zinc-400 hover:bg-zinc-700"
+                }`}
+              >
+                {SCALE_LABELS[s]}
+              </button>
+            );
+          })}
+        </div>
+      </fieldset>
       <button
         type="button"
         onClick={onSave}

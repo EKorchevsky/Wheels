@@ -1,7 +1,8 @@
 "use client";
 
+import { formatSourceTooltip } from "@/lib/dndSources";
 import React, { useEffect, useState } from "react";
-import { X } from "lucide-react";
+import { Trash2, X } from "lucide-react";
 import { fetchMonster } from "@/lib/encounterApi";
 import { MonsterFull } from "@/types/encounters";
 import { biomeLabel, ErrorBox, errorMessage } from "./shared";
@@ -307,9 +308,12 @@ function Statblock({ monster }: { monster: MonsterFull }) {
 export default function StatblockModal({
   monsterId,
   onClose,
+  onDelete,
 }: {
   monsterId: number;
   onClose: () => void;
+  /** Если передан, в шапке появляется кнопка «Удалить» */
+  onDelete?: (name: string) => void;
 }) {
   const [monster, setMonster] = useState<MonsterFull | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -352,19 +356,30 @@ export default function StatblockModal({
             <h3 className="text-lg font-semibold text-white">{monster?.name ?? "Загрузка..."}</h3>
             {monster && (
               <p className="text-xs text-zinc-500">
-                {monster.source}
+                <span title={formatSourceTooltip(monster.source)}>{monster.source}</span>
                 {monster.page !== null && `, стр. ${monster.page}`}
               </p>
             )}
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="text-zinc-500 hover:text-zinc-300 cursor-pointer"
-            aria-label="Закрыть"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <div className="flex items-center gap-3">
+            {onDelete && monster && (
+              <button
+                type="button"
+                onClick={() => onDelete(monster.name)}
+                className="flex items-center gap-1 text-xs text-zinc-500 hover:text-red-400 cursor-pointer"
+              >
+                <Trash2 className="w-4 h-4" /> Удалить
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="text-zinc-500 hover:text-zinc-300 cursor-pointer"
+              aria-label="Закрыть"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
         </div>
         <div className="overflow-y-auto p-5 pt-3">
           {error && <ErrorBox message={error} />}

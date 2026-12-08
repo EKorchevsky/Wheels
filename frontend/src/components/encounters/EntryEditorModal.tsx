@@ -1,5 +1,6 @@
 "use client";
 
+import { formatSourceTooltip } from "@/lib/dndSources";
 import React, { useState } from "react";
 import { Plus, Trash2, X } from "lucide-react";
 import {
@@ -83,7 +84,8 @@ function MonsterPicker({
             >
               {monster.name}{" "}
               <span className="text-zinc-500">
-                CR {monster.cr} · {monster.xp} XP · {monster.source}
+                CR {monster.cr} · {monster.xp} XP ·{" "}
+                <span title={formatSourceTooltip(monster.source)}>{monster.source}</span>
               </span>
             </button>
             <button type="button" onClick={() => onPick(monster)} className={BTN_ICON} title="Добавить в строку">

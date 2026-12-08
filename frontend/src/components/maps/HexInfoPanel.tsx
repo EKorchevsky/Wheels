@@ -13,6 +13,7 @@ import type {
   HexCellPayload,
   SelectedHex,
 } from "@/types/maps";
+import TerrainCheatsheet from "./TerrainCheatsheet";
 
 export const DANGER_LABELS: Record<DangerLevel, string> = {
   safe: "Безопасно",
@@ -38,6 +39,8 @@ interface Props {
   cells: Map<string, HexCell>;
   onCellChanged: (cell: HexCell) => void;
   playerMode?: boolean;
+  hubIds: string[];
+  onToggleHub: (id: string) => void;
 }
 
 export default function HexInfoPanel(props: Props) {
@@ -83,7 +86,7 @@ function Field({
   children,
 }: {
   label: string;
-  inherited?: boolean;
+  inherited?: string | null;
   children: React.ReactNode;
 }) {
   return (
@@ -92,7 +95,7 @@ function Field({
         {label}
         {inherited && (
           <span className="px-1 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
-            от региона 12m
+            {inherited}
           </span>
         )}
       </span>
@@ -116,10 +119,16 @@ function HexEditor({
   grid,
   cells,
   onCellChanged,
+  hubIds,
+  onToggleHub,
 }: Props & { selected: SelectedHex }) {
+  const hexId = cellKey(selected.scale, selected.q, selected.r);
   const own = cells.get(cellKey(selected.scale, selected.q, selected.r)) ?? null;
+  const is24 = selected.scale === "24m";
   const is6 = selected.scale === "6m";
   const eff = useMemo(() => resolveEffective(cells, selected, grid), [cells, selected, grid]);
+  const srcLabel = (k: keyof typeof eff.source, own: unknown) =>
+    !is24 && own === null && eff.source[k] ? (eff.source[k] === "24m" ? "от провинции 24m" : "от региона 12m") : null;
   const { filters } = useMonsterFilters(0);
 
   const [tables, setTables] = useState<TableSummary[]>([]);
@@ -144,6 +153,7 @@ function HexEditor({
     discovery_status: (own?.discovery_status as DiscoveryStatus) ?? "unknown",
     notes_public: own?.notes_public ?? null,
     notes_dm: own?.notes_dm ?? null,
+    has_road: own?.has_road ?? false,
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -157,7 +167,7 @@ function HexEditor({
   }, [filters, form.biome]);
 
   // Форма -> эффективные значения (локальное переопределяет унаследованное)
-  const formTableId = form.encounter_table_id ?? (is6 ? eff.encounter_table_id : null);
+  const formTableId = form.encounter_table_id ?? (is24 ? null : eff.encounter_table_id);
 
   const run = async (fn: () => Promise<HexCell>) => {
     setBusy(true);
@@ -184,12 +194,13 @@ function HexEditor({
         discovery_status: "unknown",
         notes_public: null,
         notes_dm: null,
+        has_road: false,
       });
       return cell;
     });
 
   const text = (v: string | null) => (v === null || v === "" ? null : v);
-  const inheritLabel = "Унаследовано";
+  const inheritLabel = is24 ? "Не задано" : "Унаследовано";
 
   return (
     <section className="space-y-3">
@@ -204,10 +215,38 @@ function HexEditor({
               регион 12m ({eff.parent.q}, {eff.parent.r})
             </span>
           )}
+          {eff.parent24 && (
+            <span className="text-[11px] font-normal px-1.5 rounded bg-zinc-800 border border-zinc-700 text-zinc-300">
+              провинция 24m ({eff.parent24.q}, {eff.parent24.r})
+            </span>
+          )}
         </h3>
       </div>
 
-      <Field label={is6 ? "Название POI" : "Название региона"}>
+      <TerrainCheatsheet biome={form.biome ?? (is24 ? null : eff.biome)} hasRoad={form.has_road} />
+      <div className="flex items-center gap-4">
+        <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={form.has_road}
+            onChange={(e) => set("has_road", e.target.checked)}
+            className="accent-sky-500"
+          />
+          Хорошая дорога
+        </label>
+        {/* Хаб хранится в браузере и применяется сразу, без «Сохранить гекс» */}
+        <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={hubIds.includes(hexId)}
+            onChange={() => onToggleHub(hexId)}
+            className="accent-sky-500"
+          />
+          База / Хаб
+        </label>
+      </div>
+
+      <Field label={is6 ? "Название POI" : is24 ? "Название провинции" : "Название региона"}>
         <input
           className={INPUT}
           value={form.region_name ?? ""}
@@ -217,13 +256,13 @@ function HexEditor({
       </Field>
 
       <div className="grid grid-cols-2 gap-2">
-        <Field label="Тир" inherited={is6 && form.tier === null && eff.inherited.tier}>
+        <Field label="Тир" inherited={srcLabel("tier", form.tier)}>
           <select
             className={INPUT}
             value={form.tier ?? ""}
             onChange={(e) => set("tier", e.target.value === "" ? null : Number(e.target.value))}
           >
-            <option value="">{is6 ? inheritLabel : "—"}</option>
+            <option value="">{inheritLabel}</option>
             {[1, 2, 3, 4].map((t) => (
               <option key={t} value={t}>
                 {t}
@@ -231,13 +270,13 @@ function HexEditor({
             ))}
           </select>
         </Field>
-        <Field label="Опасность" inherited={is6 && form.danger_level === null && eff.inherited.danger_level}>
+        <Field label="Опасность" inherited={srcLabel("danger_level", form.danger_level)}>
           <select
             className={INPUT}
             value={form.danger_level ?? ""}
             onChange={(e) => set("danger_level", (e.target.value || null) as DangerLevel | null)}
           >
-            <option value="">{is6 ? inheritLabel : "—"}</option>
+            <option value="">{inheritLabel}</option>
             {(Object.keys(DANGER_LABELS) as DangerLevel[]).map((d) => (
               <option key={d} value={d}>
                 {DANGER_LABELS[d]}
@@ -247,9 +286,9 @@ function HexEditor({
         </Field>
       </div>
 
-      <Field label="Биом" inherited={is6 && form.biome === null && eff.inherited.biome}>
+      <Field label="Биом" inherited={srcLabel("biome", form.biome)}>
         <select className={INPUT} value={form.biome ?? ""} onChange={(e) => set("biome", text(e.target.value))}>
-          <option value="">{is6 ? inheritLabel : "—"}</option>
+          <option value="">{inheritLabel}</option>
           {biomes.map((b) => (
             <option key={b} value={b}>
               {b}
@@ -260,14 +299,14 @@ function HexEditor({
 
       <Field
         label="Таблица энкаунтеров"
-        inherited={is6 && form.encounter_table_id === null && eff.inherited.encounter_table_id}
+        inherited={srcLabel("encounter_table_id", form.encounter_table_id)}
       >
         <select
           className={INPUT}
           value={form.encounter_table_id ?? ""}
           onChange={(e) => set("encounter_table_id", e.target.value === "" ? null : Number(e.target.value))}
         >
-          <option value="">{is6 ? inheritLabel : "—"}</option>
+          <option value="">{inheritLabel}</option>
           {tables.map((t) => (
             <option key={t.id} value={t.id}>
               {t.name}
@@ -325,7 +364,7 @@ function HexEditor({
       </div>
       {error && <p className="text-xs text-rose-400">{error}</p>}
 
-      <EncounterBlock tableId={formTableId} tables={tables} inherited={is6 && form.encounter_table_id === null} />
+      <EncounterBlock tableId={formTableId} tables={tables} inherited={srcLabel("encounter_table_id", form.encounter_table_id)} />
     </section>
   );
 }
@@ -337,7 +376,7 @@ function EncounterBlock({
 }: {
   tableId: number | null;
   tables: TableSummary[];
-  inherited: boolean;
+  inherited: string | null;
 }) {
   const [result, setResult] = useState<{ tableId: number; roll: RollResult } | null>(null);
   const [loot, setLoot] = useState<LootGenerateResponse | null>(null);
@@ -387,7 +426,7 @@ function EncounterBlock({
       ) : (
         <p className="text-xs text-zinc-400">
           Таблица: <span className="text-zinc-100">{table?.name ?? `#${tableId}`}</span>
-          {inherited && <span className="ml-1.5 text-amber-300">(от региона 12m)</span>}
+          {inherited && <span className="ml-1.5 text-amber-300">({inherited})</span>}
         </p>
       )}
       <button

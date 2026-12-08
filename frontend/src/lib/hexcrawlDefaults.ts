@@ -1,25 +1,44 @@
+import { parseHexId } from "@/lib/terrainRules";
 import type {
   DangerLevel,
   HexcrawlRulesetConfig,
   HexcrawlWatchState,
+  HexScale,
 } from "@/types/maps";
+
+export const ALL_SCALES: HexScale[] = ["24m", "12m", "6m"];
+
+/** Без дублей, в порядке 24m → 6m; пустой список заменяется на все слои. */
+export function normalizeScales(src: HexScale[] | null | undefined): HexScale[] {
+  const list = ALL_SCALES.filter((s) => src?.includes(s));
+  return list.length ? list : [...ALL_SCALES];
+}
 
 export function defaultRuleset(): HexcrawlRulesetConfig {
   return {
+    zoom_threshold_12m: 0.75,
     watches_per_day: 6,
     hours_per_watch: 4,
     ration_watch: 6,
+    visible_scales: [...ALL_SCALES],
     encounter_check: {
       dice: "1d12",
+      dice_by_danger: { safe: "1d12", borderland: "1d12", dangerous: "1d12", deadly: "1d12" },
       wandering_rolls_by_danger: { safe: [], borderland: [1], dangerous: [1, 2], deadly: [1, 2, 3] },
       exploration_rolls: [12],
       exploration_requires_movement: true,
     },
     paces: {
-      fast: { label: "Быстрый", miles_per_watch: 4, perception_mod: -5, navigation_mod: -2, can_forage: false },
-      normal: { label: "Обычный", miles_per_watch: 3, perception_mod: 0, navigation_mod: 0, can_forage: false },
-      slow: { label: "Медленный", miles_per_watch: 2, perception_mod: 0, navigation_mod: 2, can_forage: true },
-      explore: { label: "Исследование", miles_per_watch: 1, perception_mod: 0, navigation_mod: 0, can_forage: true },
+      fast: { label: "Быстрый", miles_per_watch: 18, perception_mod: -5, navigation_mod: -5, can_forage: false },
+      normal: { label: "Обычный", miles_per_watch: 12, perception_mod: 0, navigation_mod: 0, can_forage: false },
+      slow: {
+        label: "Медленный", miles_per_watch: 9, perception_mod: 0, navigation_mod: 0, can_forage: true,
+        navigation_mode: "advantage", wandering_mode: "disadvantage",
+      },
+      explore: {
+        label: "Исследование", miles_per_watch: 6, perception_mod: 0, navigation_mod: 0, can_forage: true,
+        navigation_mode: "advantage", encounter_mode: "advantage",
+      },
     },
     hex_travel: { miles_near_edge: 6, miles_far_edge: 12 },
     navigation: {
@@ -54,7 +73,10 @@ export function defaultRuleset(): HexcrawlRulesetConfig {
 }
 
 export function defaultWatchState(): HexcrawlWatchState {
-  return { current_watch: 1, progress_miles: 0, ticks: [], standing_orders: [] };
+  return {
+    current_watch: 1, progress_miles: 0, banked_miles: 0, party_scale: "6m", target_hex_id: null, route_hex_ids: [], travel_watches_today: 0, weather: null,
+    ticks: [], standing_orders: [], log: [],
+  };
 }
 
 const DANGERS: DangerLevel[] = ["safe", "borderland", "dangerous", "deadly"];
@@ -76,11 +98,14 @@ export function mergeRuleset(
   const paces = { ...d.paces };
   for (const [k, v] of Object.entries(src.paces ?? {})) paces[k] = { ...(d.paces[k] ?? d.paces.normal), ...v };
   return {
+    zoom_threshold_12m: src.zoom_threshold_12m ?? d.zoom_threshold_12m,
     watches_per_day: src.watches_per_day ?? d.watches_per_day,
     hours_per_watch: src.hours_per_watch ?? d.hours_per_watch,
     ration_watch: src.ration_watch ?? d.ration_watch,
+    visible_scales: normalizeScales(src.visible_scales),
     encounter_check: {
       dice: ec?.dice ?? d.encounter_check.dice,
+      dice_by_danger: { ...d.encounter_check.dice_by_danger, ...(ec?.dice_by_danger ?? {}) },
       wandering_rolls_by_danger: wandering,
       exploration_rolls: ec?.exploration_rolls ?? d.encounter_check.exploration_rolls,
       exploration_requires_movement:
@@ -113,7 +138,14 @@ export function mergeWatchState(
   return {
     current_watch: src.current_watch ?? d.current_watch,
     progress_miles: src.progress_miles ?? d.progress_miles,
+    banked_miles: src.banked_miles ?? 0,
+    party_scale: src.party_scale ?? parseHexId(src.target_hex_id ?? null)?.scale ?? "6m",
+    target_hex_id: src.target_hex_id ?? null,
+    route_hex_ids: src.route_hex_ids ?? [],
+    travel_watches_today: src.travel_watches_today ?? 0,
+    weather: src.weather ?? null,
     ticks: src.ticks ?? [],
     standing_orders: src.standing_orders ?? [],
+    log: (src.log ?? []).slice(0, 30),
   };
 }

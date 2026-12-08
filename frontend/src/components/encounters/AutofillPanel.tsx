@@ -22,6 +22,7 @@ import {
   extOptions,
   SourcesFilter,
   TriState,
+  withExcludeKeys,
   biomeLabel,
   biomeOptions,
   BTN,
@@ -43,9 +44,14 @@ const ALIGNMENTS: [string, string][] = [
   ["U", "без мировоззрения"],
 ];
 
-type ListKey =
-  | "anchor_types" | "creature_types" | "sources" | "damage_tags"
-  | "alignments" | "exclude_alignments";
+// Группа фильтра и её список исключений
+const EXCLUDE_KEY = {
+  creature_types: "exclude_types",
+  sources: "exclude_sources",
+  damage_tags: "exclude_damage_tags",
+  misc_tags: "exclude_misc_tags",
+  alignments: "exclude_alignments",
+} as const;
 
 export const DEFAULT_PARAMS: GenerationParams = {
   environment: null,
@@ -156,13 +162,16 @@ export default function AutofillPanel({
   const patch = (change: GenerationParams) => onChange({ ...params, ...change });
   const same = (values: string[]): [string, string][] => values.map((v) => [v, v]);
 
-  const chip = (key: ListKey, label: string, options: [string, string][]) => (
+  const patchPair = (key: keyof typeof EXCLUDE_KEY, inc: string[], exc: string[]) =>
+    patch({ [key]: inc.length ? inc : null, [EXCLUDE_KEY[key]]: exc.length ? exc : null });
+  const chip = (key: keyof typeof EXCLUDE_KEY, label: string, options: [string, string][]) => (
     <Chips
       key={key}
       label={label}
       options={options}
       selected={params[key] ?? []}
-      onChange={(value) => patch({ [key]: value.length ? value : null })}
+      excluded={params[EXCLUDE_KEY[key]] ?? []}
+      onChange={(inc, exc) => patchPair(key, inc, exc)}
     />
   );
   const ext = (field: Parameters<typeof ExtChips>[0]["field"]) => (
@@ -188,7 +197,10 @@ export default function AutofillPanel({
     difficulty: tableType === "single" ? (params.difficulty ?? "moderate") : null,
   };
   const basicCount =
-    countSelected(params, ["anchor_types", "creature_types", "sizes", "alignments", "exclude_alignments"]) +
+    countSelected(params, [
+      "anchor_types", "creature_types", "exclude_types", "sizes", "exclude_sizes",
+      "alignments", "exclude_alignments",
+    ]) +
     (params.environment != null ? 1 : 0) +
     (tableType === "hexcrawl_2d6" && params.hexcrawl_danger !== DEFAULT_PARAMS.hexcrawl_danger ? 1 : 0) +
     flags.filter(([key]) => Boolean(params[key]) !== Boolean(DEFAULT_PARAMS[key])).length;
@@ -267,23 +279,29 @@ export default function AutofillPanel({
                 />
               ))}
             </div>
-            {chip("anchor_types", "Тема региона (около 40% боевых слотов)", same(filters?.creature_types ?? []))}
-            {chip("creature_types", "Только эти типы существ", same(filters?.creature_types ?? []))}
+            {/* Тема — предпочтение, а не фильтр: исключения делаются в «Типах существ» */}
+            <Chips
+              twoState
+              label="Тема региона (около 40% боевых слотов)"
+              options={same(filters?.creature_types ?? [])}
+              selected={params.anchor_types ?? []}
+              onChange={(value) => patch({ anchor_types: value.length ? value : null })}
+            />
+            {chip("creature_types", "Типы существ", same(filters?.creature_types ?? []))}
             {ext("sizes")}
-            {chip("alignments", "Только мировоззрения (любое из)", ALIGNMENTS)}
-            {chip("exclude_alignments", "Исключить мировоззрения", ALIGNMENTS)}
+            {chip("alignments", "Мировоззрения", ALIGNMENTS)}
           </Accordion>
 
-          <Accordion title="Источники" count={params.sources?.length ?? 0}>
+          <Accordion title="Источники" count={countSelected(params, ["sources", "exclude_sources"])}>
             <SourcesFilter
-              searchPlaceholder="Поиск по коду: AitFR, XMM…"
               available={filters?.sources ?? []}
               selected={params.sources ?? []}
-              onChange={(value) => patch({ sources: value.length ? value : null })}
+              excluded={params.exclude_sources ?? []}
+              onChange={(inc, exc) => patchPair("sources", inc, exc)}
             />
           </Accordion>
 
-          <Accordion title="Бой и контроль" count={countSelected(params, COMBAT_KEYS)}>
+          <Accordion title="Бой и контроль" count={countSelected(params, withExcludeKeys(COMBAT_KEYS))}>
             {chip("damage_tags", "Наносят урон", DAMAGE_TAGS)}
             {ext("conditions")}
             {ext("saves")}
@@ -293,11 +311,12 @@ export default function AutofillPanel({
               label="Расширенная тактика"
               options={miscOptions.length ? miscOptions : MISC_FALLBACK}
               selected={params.misc_tags ?? []}
-              onChange={(v) => patch({ misc_tags: v.length ? v : null })}
+              excluded={params.exclude_misc_tags ?? []}
+              onChange={(inc, exc) => patchPair("misc_tags", inc, exc)}
             />
           </Accordion>
 
-          <Accordion title="Чувства, мобильность и защита" count={countSelected(params, SENSE_KEYS)}>
+          <Accordion title="Чувства, мобильность и защита" count={countSelected(params, withExcludeKeys(SENSE_KEYS))}>
             {ext("sense_tags")}
             {ext("movement_tags")}
             {ext("damage_immunities")}
@@ -315,7 +334,7 @@ export default function AutofillPanel({
             </div>
           </Accordion>
 
-          <Accordion title="Фракции и добыча" count={countSelected(params, FACTION_KEYS)}>
+          <Accordion title="Фракции и добыча" count={countSelected(params, withExcludeKeys(FACTION_KEYS))}>
             {ext("creature_tags")}
             {ext("treasure")}
           </Accordion>

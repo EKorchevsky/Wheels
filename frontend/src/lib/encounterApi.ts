@@ -1,4 +1,4 @@
-import { request } from "@/lib/api";
+import { API_BASE, request } from "@/lib/api";
 import {
   AutofillResult,
   EntryCreate,
@@ -58,8 +58,15 @@ export function createMonster(payload: MonsterCreate): Promise<MonsterFull> {
   return send("POST", "/monsters/", payload, "Не удалось создать монстра");
 }
 
-export function deleteMonster(id: number): Promise<{ ok: boolean }> {
-  return send("DELETE", `/monsters/${id}`, undefined, "Не удалось удалить монстра");
+/** Возвращает null после удаления или названия таблиц, из-за которых сервер отказал (409). */
+export async function deleteMonster(id: number, force = false): Promise<string[] | null> {
+  const res = await fetch(`${API_BASE}/monsters/${id}${force ? "?force=true" : ""}`, {
+    method: "DELETE",
+  });
+  if (res.ok) return null;
+  const data = await res.json().catch(() => null);
+  if (res.status === 409 && Array.isArray(data?.detail?.tables)) return data.detail.tables;
+  throw new Error(typeof data?.detail === "string" ? data.detail : "Не удалось удалить монстра");
 }
 
 export function fetchMonsters(params: MonsterQuery): Promise<MonsterPage> {

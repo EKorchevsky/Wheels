@@ -1,5 +1,5 @@
 export type Orientation = "flat" | "pointy";
-export type HexScale = "12m" | "6m";
+export type HexScale = "24m" | "12m" | "6m";
 
 export interface GridParams {
   orientation: Orientation;
@@ -23,6 +23,7 @@ export interface HexCell {
   discovery_status: string;
   notes_public: string | null;
   notes_dm: string | null;
+  has_road: boolean;
 }
 
 export interface HexMapSummary extends GridParams {
@@ -51,6 +52,7 @@ export interface MapCreatePayload extends Partial<GridParams> {
 
 export type MapUpdatePayload = Partial<GridParams> & {
   name?: string;
+  travel_day?: number;
   ruleset_config?: HexcrawlRulesetConfig;
   watch_state?: HexcrawlWatchState;
 };
@@ -84,6 +86,7 @@ export interface HexCellPayload {
   discovery_status: DiscoveryStatus;
   notes_public: string | null;
   notes_dm: string | null;
+  has_road: boolean;
 }
 
 export type InheritableField = "tier" | "biome" | "danger_level" | "encounter_table_id";
@@ -93,9 +96,14 @@ export interface EffectiveHex {
   biome: string | null;
   danger_level: string | null;
   encounter_table_id: number | null;
-  /** Поля, значение которых взято у родительского 12m-региона */
+  /** Поля, значение которых унаследовано от родителя (12m или 24m) */
   inherited: Record<InheritableField, boolean>;
+  /** Откуда взято унаследованное значение */
+  source: Record<InheritableField, "12m" | "24m" | null>;
+  /** Родительский 12m-гекс (только для 6m) */
   parent: { q: number; r: number } | null;
+  /** Родительский 24m-гекс (для 12m и 6m) */
+  parent24: { q: number; r: number } | null;
 }
 
 export interface SelectedHex {
@@ -108,12 +116,17 @@ export interface SelectedHex {
 
 export type PaceKey = "fast" | "normal" | "slow" | "explore";
 
+export type RollMode = "normal" | "advantage" | "disadvantage";
+
 export interface PaceConfig {
   label: string;
   miles_per_watch: number;
   perception_mod: number;
   navigation_mod: number;
   can_forage: boolean;
+  navigation_mode?: RollMode;
+  wandering_mode?: RollMode;
+  encounter_mode?: RollMode;
 }
 
 export interface VeerEntry {
@@ -129,11 +142,15 @@ export interface ReactionEntry {
 }
 
 export interface HexcrawlRulesetConfig {
+  zoom_threshold_12m: number;
   watches_per_day: number;
   hours_per_watch: number;
   ration_watch: number;
+  /** Слои сетки, отображаемые на холсте (минимум один) */
+  visible_scales: HexScale[];
   encounter_check: {
     dice: string;
+    dice_by_danger: Record<DangerLevel, string>;
     wandering_rolls_by_danger: Record<DangerLevel, number[]>;
     exploration_rolls: number[];
     exploration_requires_movement: boolean;
@@ -180,9 +197,27 @@ export interface StandingOrder {
   default_action: string;
 }
 
+export interface WatchLogEntry {
+  id: string;
+  day: number;
+  watch: number;
+  summary: string;
+}
+
 export interface HexcrawlWatchState {
+  log?: WatchLogEntry[];
   current_watch: number;
   progress_miles: number;
+  /** Запас миль текущей вахты (только фронтенд: бэкенд поле не хранит) */
+  banked_miles: number;
+  /** Слой, на котором стоит «П» (только фронтенд, как и banked_miles) */
+  party_scale: HexScale;
+  /** Цель перехода в формате cellKey: "12m:q:r" */
+  target_hex_id: string | null;
+  /** Оставшиеся гексы маршрута до target_hex_id (только фронтенд, как и banked_miles) */
+  route_hex_ids: string[];
+  travel_watches_today: number;
+  weather: string | null;
   ticks: WatchTick[];
   standing_orders: StandingOrder[];
 }

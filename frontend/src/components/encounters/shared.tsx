@@ -1,6 +1,9 @@
 "use client";
 
+import FilterChip, { applyChipState, chipState, groupState } from "@/components/FilterChip";
+import { formatSourceTooltip } from "@/lib/dndSources";
 import React, { useEffect, useRef, useState } from "react";
+import CustomSourcePresets from "./CustomSourcePresets";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { fetchMonsterFilters, fetchMonsters } from "@/lib/encounterApi";
 import { ExtendedFilters, MonsterFilters, MonsterQuery, MonsterShort, TableType } from "@/types/encounters";
@@ -332,6 +335,11 @@ export function extOptions(key: ExtListKey, filters: MonsterFilters | null): [st
   return values.map((v) => [v, extLabel(key, v)]);
 }
 
+/** Ключи групп вместе с их парами exclude_*. */
+export function withExcludeKeys(keys: readonly string[]): string[] {
+  return keys.flatMap((k) => [k, `exclude_${k}`]);
+}
+
 /** Сколько фильтров выбрано среди переданных ключей (булевы — если не null/undefined). */
 export function countSelected(
   values: object,
@@ -348,45 +356,71 @@ export function Chips({
   label,
   options,
   selected,
+  excluded = [],
   onChange,
+  tooltip,
+  twoState,
 }: {
   label: string;
   options: [string, string][];
   selected: string[];
-  onChange: (value: string[]) => void;
+  excluded?: string[];
+  onChange: (selected: string[], excluded: string[]) => void;
+  twoState?: boolean;
+  /** Подсказка по значению: мгновенная всплывающая и нативный title. */
+  tooltip?: (value: string) => string;
 }) {
+  const [hint, setHint] = useState<{ text: string; style: React.CSSProperties } | null>(null);
+  const showHint = (value: string, target: HTMLElement) => {
+    if (!tooltip) return;
+    const rect = target.getBoundingClientRect();
+    const width = Math.min(288, window.innerWidth - 16);
+    // Не даём подсказке выйти за правый край; у нижнего края показываем над чипом
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    const above = rect.bottom + 72 > window.innerHeight;
+    setHint({
+      text: tooltip(value),
+      style: above
+        ? { left, maxWidth: width, bottom: window.innerHeight - rect.top + 4 }
+        : { left, maxWidth: width, top: rect.bottom + 4 },
+    });
+  };
   // Выбранные значения, которых нет в списке, всё равно остаются видимыми
   const known = new Set(options.map(([v]) => v));
   const all: [string, string][] = [
     ...options,
-    ...selected.filter((v) => !known.has(v)).map((v): [string, string] => [v, v]),
+    ...[...selected, ...excluded].filter((v) => !known.has(v)).map((v): [string, string] => [v, v]),
   ];
   if (all.length === 0) return null;
   return (
     <div className="space-y-1">
       <p className="text-xs text-zinc-400">{label}</p>
       <div className="flex flex-wrap gap-1.5">
-        {all.map(([value, text]) => {
-          const active = selected.includes(value);
-          return (
-            <button
-              type="button"
-              key={value}
-              aria-pressed={active}
-              onClick={() =>
-                onChange(active ? selected.filter((v) => v !== value) : [...selected, value])
-              }
-              className={`px-2 py-1 rounded-lg text-xs transition cursor-pointer ${
-                active
-                  ? "bg-zinc-200 text-zinc-950 font-medium"
-                  : "bg-zinc-950 border border-zinc-800 text-zinc-400 hover:text-zinc-200"
-              }`}
-            >
-              {text}
-            </button>
-          );
-        })}
+        {all.map(([value, text]) => (
+          <FilterChip
+            key={value}
+            state={chipState(value, selected, excluded)}
+            twoState={twoState}
+            title={tooltip?.(value)}
+            onMouseEnter={(e) => showHint(value, e.currentTarget)}
+            onMouseLeave={() => setHint(null)}
+            onFocus={(e) => showHint(value, e.currentTarget)}
+            onBlur={() => setHint(null)}
+            onChange={(state) => onChange(...applyChipState([value], state, selected, excluded))}
+          >
+            {text}
+          </FilterChip>
+        ))}
       </div>
+      {hint && (
+        <div
+          role="tooltip"
+          style={hint.style}
+          className="pointer-events-none fixed z-[100] w-max rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-100 shadow-xl"
+        >
+          {hint.text}
+        </div>
+      )}
     </div>
   );
 }
@@ -397,36 +431,31 @@ export const SOURCE_PRESETS: { label: string; values: string[] }[] = [
   { label: "Homebrew", values: ["Homebrew"] },
 ];
 
-/** Источники: поиск по коду, пресеты (переключатели) и мультивыбор чипами (ИЛИ между выбранными). */
+/** Источники: поиск по коду и названию книги, пресеты и чипы «включить / исключить». */
 export function SourcesFilter({
   available,
   selected,
+  excluded,
   onChange,
-  searchPlaceholder = "Найти источник...",
 }: {
   available: string[];
   selected: string[];
-  onChange: (value: string[]) => void;
-  searchPlaceholder?: string;
+  excluded: string[];
+  onChange: (selected: string[], excluded: string[]) => void;
 }) {
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
-  const visible = needle ? available.filter((s) => s.toLowerCase().includes(needle)) : available;
+  // Формат «КОД — Название» покрывает оба вида поиска
+  const visible = needle
+    ? available.filter((s) => formatSourceTooltip(s).toLowerCase().includes(needle))
+    : available;
   const presets = SOURCE_PRESETS.map((p) => ({
     label: p.label,
     values: p.values.filter((v) => available.includes(v)),
   })).filter((p) => p.values.length > 0);
 
-  const togglePreset = (values: string[]) => {
-    const all = values.every((v) => selected.includes(v));
-    onChange(
-      all
-        ? selected.filter((s) => !values.includes(s))
-        : [...selected, ...values.filter((v) => !selected.includes(v))],
-    );
-  };
-
-  if (available.length === 0 && selected.length === 0) return null;
+  const count = selected.length + excluded.length;
+  if (available.length === 0 && count === 0) return null;
   return (
     <div className="space-y-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -434,44 +463,37 @@ export function SourcesFilter({
           type="search"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
-          placeholder={searchPlaceholder}
+          placeholder="Поиск по коду или названию книги..."
           aria-label="Поиск источника"
           className={`${INPUT} sm:max-w-xs`}
         />
-        {selected.length > 0 && (
-          <button type="button" onClick={() => onChange([])} className={BTN}>
-            Сбросить источники ({selected.length})
+        {count > 0 && (
+          <button type="button" onClick={() => onChange([], [])} className={BTN}>
+            Сбросить источники ({count})
           </button>
         )}
       </div>
-      {presets.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {presets.map((p) => {
-            const active = p.values.every((v) => selected.includes(v));
-            return (
-              <button
-                type="button"
-                key={p.label}
-                aria-pressed={active}
-                onClick={() => togglePreset(p.values)}
-                className={`px-2 py-1 rounded-lg text-xs transition cursor-pointer ${
-                  active
-                    ? "bg-amber-500/30 text-amber-200 font-medium"
-                    : "bg-zinc-950 border border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                }`}
-              >
-                {p.label}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {presets.map((p) => (
+          <FilterChip
+            key={p.label}
+            state={groupState(p.values, selected, excluded)}
+            includeClassName="bg-amber-500/30 border-amber-500/30 text-amber-200 font-medium"
+            onChange={(state) => onChange(...applyChipState(p.values, state, selected, excluded))}
+          >
+            {p.label}
+          </FilterChip>
+        ))}
+        <CustomSourcePresets selected={selected} excluded={excluded} onChange={onChange} />
+      </div>
       {/* Выбранные остаются видимыми, даже если не проходят поиск */}
       <Chips
         label={needle ? `Найдено: ${visible.length}` : `Источники (${available.length})`}
         options={visible.map((s): [string, string] => [s, s])}
         selected={selected}
+        excluded={excluded}
         onChange={onChange}
+        tooltip={formatSourceTooltip}
       />
     </div>
   );
@@ -558,11 +580,14 @@ export function ExtChips({
       label={EXT_TITLES[field]}
       options={extOptions(field, filters)}
       selected={values[field] ?? []}
-      onChange={(v) => onChange({ [field]: v.length ? v : null })}
+      excluded={values[`exclude_${field}`] ?? []}
+      onChange={(inc, exc) =>
+        onChange({ [field]: inc.length ? inc : null, [`exclude_${field}`]: exc.length ? exc : null })
+      }
     />
   );
 }
 
 export function clearExtended(): ExtendedFilters {
-  return Object.fromEntries([...EXT_LIST_KEYS, ...EXT_BOOL_KEYS].map((k) => [k, null]));
+  return Object.fromEntries([...withExcludeKeys(EXT_LIST_KEYS), ...EXT_BOOL_KEYS].map((k) => [k, null]));
 }

@@ -1,5 +1,5 @@
 import { API_BASE, request } from "@/lib/api";
-import { getParent12mHex } from "@/lib/hexMath";
+import { getParent12mHex, getParent24mHex } from "@/lib/hexMath";
 import type {
   EffectiveHex,
   GridParams,
@@ -92,23 +92,27 @@ export function cellKey(scale: HexScale, q: number, r: number): string {
   return `${scale}:${q}:${r}`;
 }
 
-/** Эффективные свойства: для 6m — своё значение, иначе значение родительского 12m. */
+/** Эффективные свойства: 6m -> 12m -> 24m -> по умолчанию. */
 export function resolveEffective(
   cells: Map<string, HexCell>,
   sel: SelectedHex,
   grid: GridParams,
 ): EffectiveHex {
+  const { orientation: o, hex_radius_px: R, offset_x: ox, offset_y: oy } = grid;
   const own = cells.get(cellKey(sel.scale, sel.q, sel.r)) ?? null;
-  const parent =
-    sel.scale === "6m"
-      ? getParent12mHex(sel.q, sel.r, grid.orientation, grid.hex_radius_px, grid.offset_x, grid.offset_y)
-      : null;
-  const parentCell = parent ? (cells.get(cellKey("12m", parent.q, parent.r)) ?? null) : null;
-  const pick = <K extends InheritableField>(k: K): { value: HexCell[K] | null; inherited: boolean } => {
+  const parent = sel.scale === "6m" ? getParent12mHex(sel.q, sel.r, o, R, ox, oy) : null;
+  const parent24 = sel.scale === "24m" ? null : getParent24mHex(sel.scale, sel.q, sel.r, o, R, ox, oy);
+  const c12 = parent ? (cells.get(cellKey("12m", parent.q, parent.r)) ?? null) : null;
+  const c24 = parent24 ? (cells.get(cellKey("24m", parent24.q, parent24.r)) ?? null) : null;
+  const pick = <K extends InheritableField>(
+    k: K,
+  ): { value: HexCell[K] | null; source: "12m" | "24m" | null } => {
     const mine = own?.[k] ?? null;
-    if (mine !== null) return { value: mine, inherited: false };
-    const inh = parentCell?.[k] ?? null;
-    return { value: inh, inherited: inh !== null };
+    if (mine !== null) return { value: mine, source: null };
+    const v12 = c12?.[k] ?? null;
+    if (v12 !== null) return { value: v12, source: "12m" };
+    const v24 = c24?.[k] ?? null;
+    return { value: v24, source: v24 !== null ? "24m" : null };
   };
   const tier = pick("tier");
   const biome = pick("biome");
@@ -120,12 +124,19 @@ export function resolveEffective(
     danger_level: danger.value,
     encounter_table_id: table.value,
     inherited: {
-      tier: tier.inherited,
-      biome: biome.inherited,
-      danger_level: danger.inherited,
-      encounter_table_id: table.inherited,
+      tier: tier.source !== null,
+      biome: biome.source !== null,
+      danger_level: danger.source !== null,
+      encounter_table_id: table.source !== null,
+    },
+    source: {
+      tier: tier.source,
+      biome: biome.source,
+      danger_level: danger.source,
+      encounter_table_id: table.source,
     },
     parent,
+    parent24,
   };
 }
 

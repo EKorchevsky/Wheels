@@ -55,7 +55,7 @@ export default function MapsPage() {
   };
 
   return (
-    <main className="p-4 sm:p-8 max-w-7xl mx-auto space-y-4 font-sans">
+    <main className="w-full max-w-none px-4 py-4 space-y-4 font-sans">
       <header className="flex flex-wrap items-center gap-3 border-b border-zinc-800 pb-4">
         <h1 className="text-xl font-semibold mr-auto">Карта / Гексы</h1>
         <select

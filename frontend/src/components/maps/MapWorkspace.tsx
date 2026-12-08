@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { cellKey, mergeRuleset, mergeWatchState, updateMap } from "@/lib/mapApi";
 import type {
   GridParams,
@@ -9,15 +9,18 @@ import type {
   HexcrawlWatchState,
   HexMapDetail,
   HexMapSummary,
+  HexScale,
   PartyState,
   SelectedHex,
 } from "@/types/maps";
 import type { Point } from "@/lib/hexMath";
-import GridCalibrationPanel from "./GridCalibrationPanel";
+import { loadHubs, routeStats, routeSummary, saveHubs } from "@/lib/hexRoute";
+import { TRAVEL_PACES } from "@/lib/terrainRules";
+import GridCalibrationPanel, { type LayerSettings } from "./GridCalibrationPanel";
 import HexcrawlSettingsModal from "./HexcrawlSettingsModal";
 import HexInfoPanel from "./HexInfoPanel";
 import HexMapCanvas from "./HexMapCanvas";
-import TravelPanel from "./TravelPanel";
+import WatchConsole from "./WatchConsole";
 
 function gridOf(m: GridParams): GridParams {
   return {
@@ -27,6 +30,40 @@ function gridOf(m: GridParams): GridParams {
     offset_y: m.offset_y,
     zoom_threshold: m.zoom_threshold,
   };
+}
+
+// banked_miles и party_scale бэкенд не хранит — переживает перезагрузку через localStorage
+const bankKey = (mapId: number) => `wheels:banked-miles:${mapId}`;
+
+function loadBanked(mapId: number): number {
+  try {
+    return Math.max(0, Number(localStorage.getItem(bankKey(mapId))) || 0);
+  } catch {
+    return 0;
+  }
+}
+
+const scaleKey = (mapId: number) => `wheels:party-scale:${mapId}`;
+
+function loadScale(mapId: number): HexScale | null {
+  try {
+    const v = localStorage.getItem(scaleKey(mapId));
+    return v === "6m" || v === "12m" || v === "24m" ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+const routeKey = (mapId: number) => `wheels:route:${mapId}`;
+
+/** Маршрут из localStorage, только если он ведёт к сохранённой на сервере цели. */
+function loadRoute(mapId: number, target: string | null): string[] {
+  if (!target) return [];
+  try {
+    const v: unknown = JSON.parse(localStorage.getItem(routeKey(mapId)) ?? "[]");
+    if (Array.isArray(v) && v[v.length - 1] === target) return v as string[];
+  } catch {}
+  return [target];
 }
 
 /** Монтируется с key={map.id}: состояние сбрасывается при смене карты. */
@@ -46,22 +83,77 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
   );
   const [day, setDay] = useState(map.travel_day);
   const [ruleset, setRuleset] = useState(() => mergeRuleset(map.ruleset_config));
-  const [watchState, setWatchState] = useState(() => mergeWatchState(map.watch_state));
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [watchState, setWatchState] = useState(() => {
+    const merged = mergeWatchState(map.watch_state);
+    return {
+      ...merged,
+      banked_miles: loadBanked(map.id),
+      party_scale: loadScale(map.id) ?? merged.party_scale,
+      route_hex_ids: loadRoute(map.id, merged.target_hex_id),
+    };
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem(bankKey(map.id), String(watchState.banked_miles));
+      localStorage.setItem(scaleKey(map.id), watchState.party_scale);
+      localStorage.setItem(routeKey(map.id), JSON.stringify(watchState.route_hex_ids));
+    } catch {}
+  }, [map.id, watchState.banked_miles, watchState.party_scale, watchState.route_hex_ids]);
+  const [hubs, setHubs] = useState(() => loadHubs(map.id));
+  const toggleHub = (id: string) => {
+    const next = hubs.includes(id) ? hubs.filter((x) => x !== id) : [...hubs, id];
+    setHubs(next);
+    saveHubs(map.id, next);
+  };
+  const [paceKey, setPaceKey] = useState("normal");
+  const [settingsVersion, setSettingsVersion] = useState(0);
+  const [settingsOpen,setSettingsOpen] = useState(false);
   const [playerMode, setPlayerMode] = useState(false);
+  const [tab, setTab] = useState<"day" | "hex" | "grid">("day");
   const [rulerMode, setRulerMode] = useState(false);
   const [rulerA, setRulerA] = useState<Point | null>(null);
   const [rulerB, setRulerB] = useState<Point | null>(null);
 
-  const dirty = (Object.keys(grid) as (keyof GridParams)[]).some(
-    (k) => grid[k] !== saved[k],
-  );
+  // Несохранённые правки слоёв поверх сохранённого ruleset (сразу видны на холсте)
+  const [layerDraft, setLayerDraft] = useState<Partial<LayerSettings>>({});
+  const layers: LayerSettings = {
+    zoom_threshold_12m: layerDraft.zoom_threshold_12m ?? ruleset.zoom_threshold_12m,
+    visible_scales: layerDraft.visible_scales ?? ruleset.visible_scales,
+  };
+  const [zoom, setZoom] = useState<number | null>(null);
 
-  const persist = async (next: GridParams) => {
+  const layersDirty =
+    layers.zoom_threshold_12m !== ruleset.zoom_threshold_12m ||
+    layers.visible_scales.join() !== ruleset.visible_scales.join();
+  const stats = routeStats(
+    watchState.route_hex_ids,
+    cells,
+    grid,
+    TRAVEL_PACES.find((x) => x.key === paceKey)?.miles ?? TRAVEL_PACES[0].miles,
+    watchState.progress_miles,
+    watchState.banked_miles,
+  );
+  const routeLabel = !stats
+    ? ""
+    : stats.blocked
+      ? "путь перекрыт"
+      : routeSummary(stats);
+  const dirty =
+    layersDirty ||
+    (Object.keys(grid) as (keyof GridParams)[]).some((k) => grid[k] !== saved[k]);
+
+  const persist = async (next: GridParams, nextLayers?: LayerSettings) => {
     setSaving(true);
     setError(null);
     try {
-      const updated = await updateMap(map.id, next);
+      const updated = await updateMap(
+        map.id,
+        nextLayers ? { ...next, ruleset_config: { ...ruleset, ...nextLayers } } : next,
+      );
+      if (nextLayers) {
+        setRuleset(mergeRuleset(updated.ruleset_config));
+        setLayerDraft({});
+      }
       const fresh = gridOf(updated);
       setSaved(fresh);
       setGrid(fresh);
@@ -96,7 +188,9 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
   const saveHexcrawl = async (rs: HexcrawlRulesetConfig, ws: HexcrawlWatchState) => {
     const updated = await updateMap(map.id, { ruleset_config: rs, watch_state: ws });
     setRuleset(mergeRuleset(updated.ruleset_config));
-    setWatchState(mergeWatchState(updated.watch_state));
+    setWatchState({ ...mergeWatchState(updated.watch_state), banked_miles: ws.banked_miles, party_scale: ws.party_scale, route_hex_ids: ws.route_hex_ids });
+    setLayerDraft({});
+    setSettingsVersion((v) => v + 1);
   };
 
   const toggleRuler = () => {
@@ -115,8 +209,8 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-[1fr_340px] gap-4">
-      <div className="h-[70vh] min-h-[360px] flex flex-col gap-2">
+    <div className="flex w-full flex-col gap-4 lg:flex-row lg:items-start">
+      <div className="h-[70vh] lg:h-[calc(100vh-130px)] min-h-[360px] min-w-0 lg:flex-1 lg:sticky lg:top-4 flex flex-col gap-2">
         <div className="flex items-center justify-end gap-4">
           <button
             type="button"
@@ -141,6 +235,9 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
             width={map.image_width}
             height={map.image_height}
             grid={grid}
+            zoomThreshold12={layers.zoom_threshold_12m}
+            visibleScales={layers.visible_scales}
+            onZoomChange={setZoom}
             selected={selected}
             cells={cells}
             onSelect={setSelected}
@@ -149,21 +246,54 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
             rulerB={rulerB}
             onRulerPoint={onRulerPoint}
             party={party}
+            routeIds={watchState.route_hex_ids}
+            routeLabel={routeLabel}
+            hubIds={hubs}
             playerMode={playerMode}
           />
         </div>
       </div>
-      <aside className="space-y-5 bg-zinc-900 border border-zinc-800 rounded-xl p-4 h-fit">
-        <TravelPanel
+      <aside className="space-y-3 bg-zinc-900 border border-zinc-800 rounded-xl p-4 h-fit lg:w-[420px] lg:shrink-0">
+        <div className="flex gap-1">
+          {([["day", "День"], ["hex", "Гекс"], ["grid", "Сетка"]] as const).map(([k, label]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setTab(k)}
+              className={`flex-1 px-2 py-1 rounded-lg text-xs font-medium cursor-pointer ${
+                tab === k ? "bg-sky-600 text-white" : "bg-zinc-800 text-zinc-300 hover:bg-zinc-700"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <div className={tab === "day" ? "" : "hidden"}>
+        <WatchConsole
+          key={settingsVersion}
           mapId={map.id}
+          mapWidth={map.image_width}
+          mapHeight={map.image_height}
+          hubIds={hubs}
+          paceKey={paceKey}
+          onPaceChange={setPaceKey}
           grid={grid}
           cells={cells}
           selected={selected}
+          onSelect={setSelected}
           party={party}
           day={day}
+          ruleset={ruleset}
+          watchState={watchState}
           playerMode={playerMode}
           onMoved={onMoved}
+          onSaved={(d, ws) => {
+            setDay(d);
+            setWatchState(ws);
+          }}
         />
+        </div>
+        <div className={tab === "hex" ? "" : "hidden"}>
         <HexInfoPanel
           playerMode={playerMode}
           mapId={map.id}
@@ -171,13 +301,20 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
           grid={grid}
           cells={cells}
           onCellChanged={onCellChanged}
+          hubIds={hubs}
+          onToggleHub={toggleHub}
         />
+        </div>
+        <div className={tab === "grid" ? "" : "hidden"}>
         <GridCalibrationPanel
           grid={grid}
           dirty={dirty}
           saving={saving}
           onChange={(patch) => setGrid((g) => ({ ...g, ...patch }))}
-          onSave={() => persist(grid)}
+          onSave={() => persist(grid, layers)}
+          layers={layers}
+          onLayersChange={(patch) => setLayerDraft((d) => ({ ...d, ...patch }))}
+          zoom={zoom}
           rulerMode={rulerMode}
           onToggleRuler={toggleRuler}
           rulerA={rulerA}
@@ -194,6 +331,7 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
             void persist(next);
           }}
         />
+        </div>
         {error && <p className="text-xs text-rose-400">{error}</p>}
       </aside>
       {settingsOpen && (

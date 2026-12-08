@@ -1,14 +1,17 @@
 "use client";
 
+import { formatSourceTooltip } from "@/lib/dndSources";
 import React, { useState } from "react";
 import { ChevronDown, ChevronRight, Plus, Trash2, Upload } from "lucide-react";
-import { deleteMonster, importMonsters } from "@/lib/encounterApi";
+import { importMonsters } from "@/lib/encounterApi";
 import { ExtendedFilters, ImportResult, MonsterQuery, MonsterSortBy } from "@/types/encounters";
 import StatblockModal from "./StatblockModal";
 import CreateMonsterModal from "./CreateMonsterModal";
+import DeleteMonsterModal from "./DeleteMonsterModal";
 import MultiSelectDropdown from "./MultiSelectDropdown";
 
-type MultiKey = "creature_type" | "environment" | "source" | "tag";
+type MultiKey = "creature_type" | "environment" | "tag";
+type ExcludeKey = "exclude_types" | "exclude_environments" | "exclude_tags";
 
 import {
   biomeLabel,
@@ -29,6 +32,7 @@ import {
   useActionLock,
   useMonsterSearch,
   useMonsterFilters,
+  withExcludeKeys,
 } from "./shared";
 
 // Быстрые группы планарных биомов (учитываются только реально существующие опции)
@@ -175,8 +179,7 @@ export default function BestiaryTab({
   const [openId, setOpenId] = useState<number | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-  const remove = useActionLock();
+  const [toDelete, setToDelete] = useState<{ id: number; name: string } | null>(null);
   const { filters, error: filtersError } = useMonsterFilters(version);
   const { items, total, loading, error, hasMore, loadingMore, loadMore } = useMonsterSearch(
     query,
@@ -189,22 +192,14 @@ export default function BestiaryTab({
     setQuery((prev) => ({ ...prev, ...change }));
   }
   const advancedCount =
-    countSelected(query as ExtendedFilters, [...EXT_LIST_KEYS, ...EXT_BOOL_KEYS]) +
-    (query.source?.length ?? 0);
+    countSelected(query as ExtendedFilters, [...withExcludeKeys(EXT_LIST_KEYS), ...EXT_BOOL_KEYS]) +
+    (query.source?.length ?? 0) +
+    (query.exclude_sources?.length ?? 0);
 
-  function handleDelete(id: number, name: string) {
-    if (!window.confirm(`Удалить монстра «${name}»?`)) return;
-    setDeleteError(null);
-    remove.run(async () => {
-      await deleteMonster(id);
-      onImported();
-    }, setDeleteError);
-  }
-
-  const selects: [MultiKey, string, string[], (v: string) => string][] = [
-    ["creature_type", "Любой тип", filters?.creature_types ?? [], (v) => v],
-    ["environment", "Любой биом", filters?.environments ?? [], biomeLabel],
-    ["tag", "Любой тег", filters?.tags ?? [], (v) => v],
+  const selects: [MultiKey, ExcludeKey, string, string[], (v: string) => string][] = [
+    ["creature_type", "exclude_types", "Любой тип", filters?.creature_types ?? [], (v) => v],
+    ["environment", "exclude_environments", "Любой биом", filters?.environments ?? [], biomeLabel],
+    ["tag", "exclude_tags", "Любой тег", filters?.tags ?? [], (v) => v],
   ];
   const flags: ["is_legendary" | "has_spellcasting" | "can_fly" | "is_named_npc", string][] = [
     ["is_legendary", "Легендарные"],
@@ -259,15 +254,18 @@ export default function BestiaryTab({
               ))}
             </select>
           ))}
-          {selects.map(([key, placeholder, options, label]) => (
+          {selects.map(([key, excludeKey, placeholder, options, label]) => (
             <MultiSelectDropdown
               key={key}
               placeholder={placeholder}
               options={options}
               selected={query[key] ?? []}
+              excluded={query[excludeKey] ?? []}
               getLabel={label}
               groups={key === "environment" ? BIOME_GROUPS : undefined}
-              onChange={(next) => patch({ [key]: next.length ? next : undefined })}
+              onChange={(inc, exc) =>
+                patch({ [key]: inc.length ? inc : undefined, [excludeKey]: exc.length ? exc : undefined })
+              }
             />
           ))}
         </div>
@@ -303,7 +301,10 @@ export default function BestiaryTab({
             <SourcesFilter
               available={filters?.sources ?? []}
               selected={query.source ?? []}
-              onChange={(next) => patch({ source: next.length ? next : undefined })}
+              excluded={query.exclude_sources ?? []}
+              onChange={(inc, exc) =>
+                patch({ source: inc.length ? inc : undefined, exclude_sources: exc.length ? exc : undefined })
+              }
             />
             {EXT_LIST_KEYS.map((field) => (
               <ExtChips key={field} field={field} values={query} filters={filters} onChange={patch} />
@@ -318,7 +319,7 @@ export default function BestiaryTab({
                 />
               ))}
             </div>
-            <button type="button" onClick={() => patch({ ...clearExtended(), source: undefined })} className={BTN}>
+            <button type="button" onClick={() => patch({ ...clearExtended(), source: undefined, exclude_sources: undefined })} className={BTN}>
               Сбросить расширенные
             </button>
           </div>
@@ -327,7 +328,6 @@ export default function BestiaryTab({
 
       {error && <ErrorBox message={error} />}
       {filtersError && <ErrorBox message={filtersError} />}
-      {deleteError && <ErrorBox message={deleteError} />}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <p className="text-xs text-zinc-500">
           {loading ? "Загрузка..." : `Показано ${items.length} из ${total}`}
@@ -358,7 +358,6 @@ export default function BestiaryTab({
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2">
         {items.map((monster) => {
-          const homebrew = monster.source === "Homebrew";
           const tags = [
             monster.is_legendary && "лег.",
             monster.has_spellcasting && "закл.",
@@ -370,37 +369,36 @@ export default function BestiaryTab({
             monster.creature_type,
             `КД ${monster.ac ?? "—"}`,
             `хп ${monster.hp_avg ?? "—"}`,
-            monster.source,
-            ...tags,
           ].join(" · ");
+          const tail = tags.map((tag) => ` · ${tag}`).join("");
           return (
             <div key={monster.id} className="relative">
               <button
                 type="button"
                 onClick={() => setOpenId(monster.id)}
-                title={`${monster.name} — ${info}`}
+                title={`${monster.name} — ${info} · ${monster.source}${tail}`}
                 className="w-full min-w-0 text-left px-3 py-2 rounded-lg border border-zinc-800 bg-zinc-900/60 hover:border-zinc-600 transition cursor-pointer"
               >
                 <div className="flex items-baseline justify-between gap-2">
                   <span className="font-semibold text-sm text-white truncate">{monster.name}</span>
-                  <span className={`text-xs font-mono text-amber-400 shrink-0 ${homebrew ? "mr-5" : ""}`}>
+                  <span className="text-xs font-mono text-amber-400 shrink-0 mr-5">
                     CR {monster.cr}
                   </span>
                 </div>
-                <div className="text-xs text-zinc-400 truncate">{info}</div>
+                <div className="text-xs text-zinc-400 truncate">
+                  {info} · <span title={formatSourceTooltip(monster.source)}>{monster.source}</span>
+                  {tail}
+                </div>
               </button>
-              {homebrew && (
-                <button
-                  type="button"
-                  onClick={() => handleDelete(monster.id, monster.name)}
-                  disabled={remove.busy}
-                  className="absolute top-1.5 right-2 p-0.5 rounded text-zinc-500 hover:text-red-400 cursor-pointer"
-                  aria-label={`Удалить ${monster.name}`}
-                  title="Удалить"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => setToDelete({ id: monster.id, name: monster.name })}
+                className="absolute top-1.5 right-2 p-0.5 rounded text-zinc-500 hover:text-red-400 cursor-pointer"
+                aria-label={`Удалить ${monster.name}`}
+                title="Удалить"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+              </button>
             </div>
           );
         })}
@@ -425,7 +423,26 @@ export default function BestiaryTab({
         />
       )}
       {openId !== null && (
-        <StatblockModal key={openId} monsterId={openId} onClose={() => setOpenId(null)} />
+        <StatblockModal
+          key={openId}
+          monsterId={openId}
+          onClose={() => setOpenId(null)}
+          onDelete={(name) => {
+            setToDelete({ id: openId, name });
+            setOpenId(null);
+          }}
+        />
+      )}
+      {toDelete && (
+        <DeleteMonsterModal
+          key={toDelete.id}
+          monster={toDelete}
+          onClose={() => setToDelete(null)}
+          onDeleted={() => {
+            setToDelete(null);
+            onImported();
+          }}
+        />
       )}
     </div>
   );

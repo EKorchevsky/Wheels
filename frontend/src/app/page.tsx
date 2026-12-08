@@ -21,6 +21,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import FilterChip, { applyChipState, chipState } from "@/components/FilterChip";
 import { CatalogItem, Shop, ShopShort, SpecialOrder } from "@/types";
 import {
   addItemToShop,
@@ -78,7 +79,8 @@ export default function ShopPage() {
 
   // Каталог и фильтры витрины
   const [availableCategories, setAvailableCategories] = useState<string[]>(DEFAULT_CATEGORIES);
-  const [selectedCategory, setSelectedCategory] = useState<string>("Все");
+  const [includedCats, setIncludedCats] = useState<string[]>([]);
+  const [excludedCats, setExcludedCats] = useState<string[]>([]);
 
   // Модалка добавления предмета
   const [showAddModal, setShowAddModal] = useState(false);
@@ -205,7 +207,8 @@ export default function ShopPage() {
     setShopId(id);
     setShop(null);
     setError(null);
-    setSelectedCategory("Все");
+    setIncludedCats([]);
+    setExcludedCats([]);
     setOrderItem(null);
   }
 
@@ -415,9 +418,12 @@ export default function ShopPage() {
     );
   }
 
-  const categories = ["Все", ...Array.from(new Set(shop?.items?.map((i) => i.category) || []))];
+  const categories = Array.from(
+    new Set([...(shop?.items?.map((i) => i.category) || []), ...includedCats, ...excludedCats]),
+  );
   const filteredItems = (shop?.items || [])
-    .filter((item) => selectedCategory === "Все" || item.category === selectedCategory)
+    .filter((item) => includedCats.length === 0 || includedCats.includes(item.category))
+    .filter((item) => !excludedCats.includes(item.category))
     .sort((a, b) => a.inventory_id - b.inventory_id);
 
   const pendingOrdersCount = orders.filter((o) => o.status === "pending").length;
@@ -584,19 +590,32 @@ export default function ShopPage() {
           {/* Быстрые фильтры по категориям */}
           <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
             <Filter className="w-3.5 h-3.5 text-zinc-500 mr-1 shrink-0" />
+            <FilterChip
+              twoState
+              state={includedCats.length + excludedCats.length === 0 ? "include" : "none"}
+              onChange={() => {
+                setIncludedCats([]);
+                setExcludedCats([]);
+              }}
+              className="px-2.5 py-1 rounded-lg text-xs shrink-0"
+              noneClassName="bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
+            >
+              Все
+            </FilterChip>
             {categories.map((c) => (
-              <button
-                type="button"
+              <FilterChip
                 key={c}
-                onClick={() => setSelectedCategory(c)}
-                className={`px-2.5 py-1 rounded-lg text-xs transition shrink-0 cursor-pointer ${
-                  selectedCategory === c
-                    ? "bg-zinc-200 text-zinc-950 font-medium"
-                    : "bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-zinc-200"
-                }`}
+                state={chipState(c, includedCats, excludedCats)}
+                onChange={(state) => {
+                  const [inc, exc] = applyChipState([c], state, includedCats, excludedCats);
+                  setIncludedCats(inc);
+                  setExcludedCats(exc);
+                }}
+                className="px-2.5 py-1 rounded-lg text-xs shrink-0"
+                noneClassName="bg-zinc-900 border-zinc-800 text-zinc-400 hover:text-zinc-200"
               >
                 {c}
-              </button>
+              </FilterChip>
             ))}
           </div>
 

@@ -1,5 +1,6 @@
 "use client";
 
+import { formatSourceTooltip } from "@/lib/dndSources";
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Check, Coins, Download, Lock, LockOpen, Pencil, Plus, RefreshCw, Settings, Trash2 } from "lucide-react";
 import { exportTableToFoundryJson, exportTableToMarkdown } from "@/lib/encounterExport";
@@ -250,6 +251,7 @@ function EntryRow({
                 <button
                   type="button"
                   onClick={() => onOpenMonster(m.monster_id)}
+                  title={formatSourceTooltip(m.monster.source)}
                   className="text-zinc-100 hover:text-amber-400 underline decoration-zinc-700 cursor-pointer"
                 >
                   {m.monster.name}

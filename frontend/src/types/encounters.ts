@@ -83,6 +83,18 @@ export interface ExtendedFilters {
   has_bonus_action?: boolean | null;
   has_reaction?: boolean | null;
   has_telepathy?: boolean | null;
+  exclude_sizes?: string[] | null;
+  exclude_creature_tags?: string[] | null;
+  exclude_conditions?: string[] | null;
+  exclude_saves?: string[] | null;
+  exclude_action_tags?: string[] | null;
+  exclude_trait_tags?: string[] | null;
+  exclude_misc_tags?: string[] | null;
+  exclude_sense_tags?: string[] | null;
+  exclude_movement_tags?: string[] | null;
+  exclude_damage_immunities?: string[] | null;
+  exclude_damage_resistances?: string[] | null;
+  exclude_treasure?: string[] | null;
 }
 
 /** Query-параметры GET /monsters/ */
@@ -102,6 +114,10 @@ export interface MonsterQuery extends ExtendedFilters {
   can_fly?: boolean;
   alignment?: string;
   tag?: string[];
+  exclude_types?: string[];
+  exclude_environments?: string[];
+  exclude_sources?: string[];
+  exclude_tags?: string[];
   deduplicate?: boolean;
   is_named_npc?: boolean;
   sort_by?: MonsterSortBy;
@@ -258,6 +274,9 @@ export interface GenerationParams extends ExtendedFilters {
   alignments?: string[] | null;
   exclude_alignments?: string[] | null;
   sources?: string[] | null;
+  exclude_types?: string[] | null;
+  exclude_sources?: string[] | null;
+  exclude_damage_tags?: string[] | null;
   deduplicate?: boolean;
   exclude_named_npc?: boolean;
   damage_tags?: string[] | null;
