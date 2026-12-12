@@ -9,7 +9,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import case, or_, text
 from sqlalchemy.orm import Session, selectinload
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -26,7 +26,12 @@ SORTABLE_ITEM_COLUMNS = {
     "name": models.Item.name,
     "category": models.Item.category,
     "sub_category": models.Item.sub_category,
-    "rarity": models.Item.rarity,
+    # Редкость сортируем по порядку от Обычного к Легендарному, а не по алфавиту
+    "rarity": case(
+        {name: rank for rank, name in enumerate(schemas.ALLOWED_RARITIES)},
+        value=models.Item.rarity,
+        else_=len(schemas.ALLOWED_RARITIES),
+    ),
     "base_price": models.Item.base_price,
 }
 
@@ -109,13 +114,21 @@ def get_items(
     search: Optional[str] = None,
     category: Optional[str] = None,
     rarity: Optional[str] = None,
+    categories: Optional[str] = None,
+    rarities: Optional[str] = None,
+    sub_categories: Optional[str] = None,
+    is_template: Optional[bool] = None,
+    is_consumable: Optional[bool] = None,
+    is_enspelled: Optional[bool] = None,
+    min_price: Optional[int] = None,
+    max_price: Optional[int] = None,
     sort_by: str = "name",
     sort_asc: bool = True,
     blacklisted_in_shop: Optional[int] = None,
     db: Session = Depends(get_db),
 ):
     safe_page = max(1, page)
-    safe_limit = max(1, min(limit, 1000))
+    safe_limit = max(1, min(limit, 5000))
 
     query = db.query(models.Item)
     if search:
@@ -124,6 +137,33 @@ def get_items(
         query = query.filter(models.Item.category == category)
     if rarity and rarity != "Все":
         query = query.filter(models.Item.rarity == rarity)
+
+    # Мультивыбор: значения через запятую («Оружие,Броня»)
+    def split_values(raw: Optional[str]) -> List[str]:
+        return [part.strip() for part in (raw or "").split(",") if part.strip()]
+
+    if values := split_values(categories):
+        query = query.filter(models.Item.category.in_(values))
+    if values := split_values(rarities):
+        query = query.filter(models.Item.rarity.in_(values))
+    if values := split_values(sub_categories):
+        # У шаблонов подтипы хранятся списком через запятую — ищем вхождение любого
+        query = query.filter(
+            or_(
+                models.Item.sub_category.in_(values),
+                *(models.Item.sub_category.ilike(f"%{value}%") for value in values),
+            )
+        )
+    if is_template is not None:
+        query = query.filter(models.Item.is_template == is_template)
+    if is_consumable is not None:
+        query = query.filter(models.Item.is_consumable == is_consumable)
+    if is_enspelled is not None:
+        query = query.filter(models.Item.is_enspelled == is_enspelled)
+    if min_price is not None:
+        query = query.filter(models.Item.base_price >= min_price)
+    if max_price is not None:
+        query = query.filter(models.Item.base_price <= max_price)
 
     if blacklisted_in_shop is not None:
         # Только предметы из чёрного списка указанной лавки
@@ -135,9 +175,12 @@ def get_items(
     total = query.count()
 
     sort_column = SORTABLE_ITEM_COLUMNS.get(sort_by, models.Item.name)
-    # id вторым ключом: без него страницы с одинаковыми значениями могут пересекаться
+    # Название вторым ключом (внутри одной редкости/категории — по алфавиту), id третьим:
+    # без него страницы с одинаковыми значениями могут пересекаться
     query = query.order_by(
-        sort_column.asc() if sort_asc else sort_column.desc(), models.Item.id.asc()
+        sort_column.asc() if sort_asc else sort_column.desc(),
+        models.Item.name.asc(),
+        models.Item.id.asc(),
     )
 
     offset = (safe_page - 1) * safe_limit
@@ -150,6 +193,36 @@ def get_items(
         "limit": safe_limit,
         "total_pages": max(1, (total + safe_limit - 1) // safe_limit),
     }
+
+
+@app.post("/items/refs", tags=["Items"])
+def items_to_refs(ids: List[int] = Body(..., embed=True), db: Session = Depends(get_db)):
+    """id предметов -> переносимые ссылки (имя, категория, редкость) для экспорта списков."""
+    rows = db.query(models.Item).filter(models.Item.id.in_(ids)).all()
+    by_id = {r.id: r for r in rows}
+    return [
+        {"name": by_id[i].name, "category": by_id[i].category, "rarity": by_id[i].rarity}
+        for i in ids
+        if i in by_id
+    ]
+
+
+@app.post("/items/resolve", tags=["Items"])
+def resolve_item_refs(refs: List[dict] = Body(..., embed=True), db: Session = Depends(get_db)):
+    """Ссылки (имя, категория, редкость) -> предметы каталога; точное совпадение важнее имени."""
+    exact, by_name = {}, {}
+    for item in db.query(models.Item).order_by(models.Item.id):
+        exact.setdefault((item.name, item.category, item.rarity), item)
+        by_name.setdefault(item.name, item)
+    found, missing = [], []
+    for ref in refs:
+        name = ref.get("name") if isinstance(ref, dict) else None
+        item = exact.get((name, ref.get("category"), ref.get("rarity"))) or by_name.get(name)
+        if item is None:
+            missing.append(str(name))
+        else:
+            found.append({"id": item.id, "name": item.name})
+    return {"found": found, "missing": missing}
 
 
 @app.post("/items/", tags=["Items"])
@@ -541,20 +614,36 @@ def toggle_shop_blacklist(
 
 
 @app.post("/shops/{shop_id}/next-day", tags=["Shops"])
-def advance_shop_day(shop_id: int, db: Session = Depends(get_db)):
+def advance_shop_day(
+    shop_id: int,
+    days: int = Query(1, ge=1, le=365),
+    db: Session = Depends(get_db),
+):
     shop = services.lock_shop(db, shop_id)
 
+    # Один снимок на весь прыжок: «предыдущий день» откатывает его целиком
     services.save_shop_snapshot(shop_id=shop.id, db=db, max_depth=5)
 
-    curr = services.normalize_date(shop.current_date) + timedelta(days=1)
-    shop.current_date = curr
+    for _ in range(days):
+        curr = services.normalize_date(shop.current_date) + timedelta(days=1)
+        shop.current_date = curr
 
-    services.simulate_npc_purchases(shop, db)
+        services.simulate_npc_purchases(shop, db)
 
-    if curr >= services.normalize_date(shop.next_supply_date):
-        services.trigger_caravan_arrival(shop, db)
+        caravan_arrived = curr >= services.normalize_date(shop.next_supply_date)
+        if caravan_arrived:
+            services.trigger_caravan_arrival(shop, db)
 
-    services.process_pending_orders(shop, db)
+        services.process_pending_orders(shop, db)
+        db.flush()
+
+        if caravan_arrived:
+            services.save_shop_snapshot(
+                shop_id=shop.id,
+                db=db,
+                max_depth=services.CARAVAN_SNAPSHOT_DEPTH,
+                kind=services.CARAVAN_SNAPSHOT_KIND,
+            )
 
     db.commit()
     db.refresh(shop)
@@ -566,6 +655,13 @@ def prev_day(shop_id: int, db: Session = Depends(get_db)):
     shop = services.lock_shop(db, shop_id)
 
     return services.restore_shop_snapshot(shop, db)
+
+
+@app.post("/shops/{shop_id}/restore-caravan/{snapshot_id}", tags=["Shops"])
+def restore_caravan(shop_id: int, snapshot_id: int, db: Session = Depends(get_db)):
+    shop = services.lock_shop(db, shop_id)
+
+    return services.restore_shop_snapshot(shop, db, snapshot_id=snapshot_id)
 
 
 @app.patch("/shops/{shop_id}/price-multiplier", tags=["Shops"])
@@ -620,6 +716,7 @@ def add_item_to_shop(
             models.ShopInventory.item_id == item.id,
             models.ShopInventory.custom_name == custom_name,
             models.ShopInventory.is_base_shelf.is_(False),
+            models.ShopInventory.order_id.is_(None),
         )
         .first()
     )
@@ -632,6 +729,7 @@ def add_item_to_shop(
         existing.quantity += payload.quantity
         existing.price = final_price
         existing.base_price = base_price
+        existing.is_pinned = True
     else:
         db.add(
             models.ShopInventory(
@@ -643,6 +741,7 @@ def add_item_to_shop(
                 base_price=base_price,
                 custom_name=custom_name,
                 custom_sub_category=custom_sub_category,
+                is_pinned=True,
             )
         )
 
@@ -681,7 +780,7 @@ def sell_shop_item(shop_id: int, inventory_id: int, db: Session = Depends(get_db
     log_msg = f"Продано игрокам: {item_name} (1 шт.) за {sold_price} зм"
     if inv.quantity <= 0:
         log_msg += " [Товар закончился]"
-        db.delete(inv)
+        services.remove_inventory_row(inv, db)
         services.sync_base_shelf(shop, db)
 
     db.add(
@@ -728,9 +827,11 @@ def update_inventory_item(
     if payload.price is not None:
         inv_item.price = payload.price
         inv_item.base_price = services.base_from_price(payload.price, shop.price_multiplier)
+    if payload.is_pinned is not None:
+        inv_item.is_pinned = payload.is_pinned
     if payload.quantity is not None:
         if payload.quantity <= 0:
-            db.delete(inv_item)
+            services.remove_inventory_row(inv_item, db)
             services.sync_base_shelf(shop, db)
             db.commit()
             return {"detail": "Товар удален из витрины (количество 0)"}
@@ -750,7 +851,7 @@ def delete_inventory_item(inventory_id: int, db: Session = Depends(get_db)):
             detail="Это товар базовой полки: уберите его в настройках лавки",
         )
 
-    db.delete(inv_item)
+    services.remove_inventory_row(inv_item, db)
     db.commit()
     return {"detail": "Товар убран с витрины"}
 
@@ -844,6 +945,8 @@ def cancel_special_order(shop_id: int, order_id: int, db: Session = Depends(get_
     if not order or order.status == "cancelled":
         raise HTTPException(status_code=404, detail="Заказ не найден")
 
+    if order.status == "ready":
+        db.query(models.ShopInventory).filter(models.ShopInventory.order_id == order.id).delete()
     order.status = "cancelled"
     db.commit()
     return {"status": "ok"}

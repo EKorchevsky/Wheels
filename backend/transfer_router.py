@@ -19,6 +19,7 @@ import backend.encounter_schemas as encounter_schemas
 import backend.map_schemas as map_schemas
 import backend.models as models
 import backend.schemas as schemas
+import backend.services as services
 from backend.database import get_db
 from backend.encounter_router import invalidate_monster_filters
 from backend.map_router import MAPS_DIR, MAPS_URL_PREFIX, detect_image
@@ -251,6 +252,7 @@ class InventoryRecord(BaseModel):
     custom_sub_category: Optional[str] = None
     caravans_survived: int = 0
     is_base_shelf: bool = False
+    is_pinned: bool = False
 
 
 class OrderRecord(BaseModel):
@@ -281,6 +283,21 @@ def export_shops(db: Session) -> list:
     def listed(ids) -> list:
         return [refs[i] for i in ids or [] if i in refs]
 
+    def inventory(shop) -> list:
+        # Связь с заказом — номером в списке orders: id в другой базе будут иными
+        order_refs = {
+            o.id: n for n, o in enumerate(o for o in shop.special_orders if o.item_id in refs)
+        }
+        return [
+            {
+                **columns(row, "shop_id", "item_id", "order_id"),
+                "item": refs[row.item_id],
+                "order_ref": order_refs.get(row.order_id),
+            }
+            for row in shop.inventory
+            if row.item_id in refs
+        ]
+
     return [
         {
             **columns(shop, "base_shelf", "whitelist", "blacklisted_items"),
@@ -291,11 +308,7 @@ def export_shops(db: Session) -> list:
             ],
             "whitelist": listed(shop.whitelist),
             "blacklisted_items": listed(shop.blacklisted_items),
-            "inventory": [
-                {**columns(row, "shop_id", "item_id"), "item": refs[row.item_id]}
-                for row in shop.inventory
-                if row.item_id in refs
-            ],
+            "inventory": inventory(shop),
             "orders": [
                 {**columns(o, "shop_id", "item_id"), "item": refs[o.item_id]}
                 for o in shop.special_orders
@@ -349,19 +362,30 @@ def import_shops(db: Session, records: list, warnings: List[str]) -> int:
         shop = models.Shop(
             **settings.model_dump(), **ShopDates.model_validate(raw).model_dump()
         )
+        # Ключ — позиция заказа в файле: на неё ссылается order_ref товара
+        orders = {}
+        for position, row in enumerate(raw.get("orders") or []):
+            item_id = find(row["item"], name)
+            if item_id is not None:
+                orders[position] = models.SpecialOrder(
+                    item_id=item_id, **OrderRecord.model_validate(row).model_dump()
+                )
+        shop.special_orders = list(orders.values())
         shop.inventory = [
-            models.ShopInventory(item_id=i, **InventoryRecord.model_validate(row).model_dump())
+            models.ShopInventory(
+                item_id=i,
+                order=orders.get(row.get("order_ref")),
+                **InventoryRecord.model_validate(row).model_dump(),
+            )
             for i, row in with_ids(raw.get("inventory"), name)
-        ]
-        shop.special_orders = [
-            models.SpecialOrder(item_id=i, **OrderRecord.model_validate(row).model_dump())
-            for i, row in with_ids(raw.get("orders"), name)
         ]
         shop.logs = [
             models.ShopLog(**LogRecord.model_validate(row).model_dump())
             for row in raw.get("logs") or []
         ]
         db.add(shop)
+        db.flush()
+        services.link_legacy_order_rows(shop.id, db)
         existing.add((shop.name, shop.city))
         created += 1
     return created

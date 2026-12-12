@@ -75,7 +75,7 @@ export function defaultRuleset(): HexcrawlRulesetConfig {
 export function defaultWatchState(): HexcrawlWatchState {
   return {
     current_watch: 1, progress_miles: 0, banked_miles: 0, party_scale: "6m", target_hex_id: null, route_hex_ids: [], travel_watches_today: 0, weather: null,
-    ticks: [], standing_orders: [], log: [],
+    ticks: [], standing_orders: [], log: [], hub_hex_ids: [], watch_rows: [],
   };
 }
 
@@ -142,6 +142,8 @@ export function mergeWatchState(
     party_scale: src.party_scale ?? parseHexId(src.target_hex_id ?? null)?.scale ?? "6m",
     target_hex_id: src.target_hex_id ?? null,
     route_hex_ids: src.route_hex_ids ?? [],
+    hub_hex_ids: src.hub_hex_ids ?? [],
+    watch_rows: src.watch_rows ?? [],
     travel_watches_today: src.travel_watches_today ?? 0,
     weather: src.weather ?? null,
     ticks: src.ticks ?? [],

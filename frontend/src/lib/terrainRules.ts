@@ -1,6 +1,6 @@
 import { rollDice } from "@/lib/diceRoller";
 import { getParent12mHex, getParent24mHex, hexDistance } from "@/lib/hexMath";
-import type { GridParams, HexScale, PartyState, SelectedHex } from "@/types/maps";
+import type { GridParams, HexScale, PaceConfig, PartyState, SelectedHex } from "@/types/maps";
 
 export type MaxPace = "slow" | "normal" | "fast" | "special";
 
@@ -36,12 +36,31 @@ export function terrainRule(biome: string | null): TerrainRule | null {
   return TERRAIN_RULES[key === "underwater" ? "water" : key] ?? null;
 }
 
-/** Темпы перехода по возрастанию; мили за вахту. */
-export const TRAVEL_PACES = [
-  { key: "slow", label: "Медл.", miles: 8 },
+export interface TravelPace {
+  key: "slow" | "normal" | "fast";
+  label: string;
+  miles: number;
+}
+
+/** Темпы перехода по возрастанию; мили за вахту по умолчанию (как в defaultRuleset). */
+export const TRAVEL_PACES: readonly TravelPace[] = [
+  { key: "slow", label: "Медл.", miles: 9 },
   { key: "normal", label: "Норм.", miles: 12 },
-  { key: "fast", label: "Быстр.", miles: 16 },
-] as const;
+  { key: "fast", label: "Быстр.", miles: 18 },
+];
+
+/** Темпы со скоростями из настроек карты; незаданные и нулевые — по умолчанию. */
+export function travelPaces(paces?: Record<string, PaceConfig>): TravelPace[] {
+  return TRAVEL_PACES.map((p) => {
+    const miles = paces?.[p.key]?.miles_per_watch;
+    return miles && miles > 0 ? { ...p, miles } : p;
+  });
+}
+
+/** Сколько вахт пути в день до форсированного марша (8 часов). */
+export function dailyTravelLimit(hoursPerWatch: number): number {
+  return Math.max(1, Math.floor(8 / (hoursPerWatch || 4)));
+}
 
 /** Максимальный темп с учётом дороги (+1 шаг). */
 export function maxPace(rule: TerrainRule, hasRoad: boolean): MaxPace {

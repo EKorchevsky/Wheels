@@ -12,6 +12,8 @@ export interface ShopItem {
   source_url?: string | null;
   is_base_shelf: boolean;
   caravans_survived: number;
+  is_pinned: boolean;
+  order_id: number | null;
 }
 
 export interface ShopLog {
@@ -49,6 +51,7 @@ export interface Shop extends ShopSettings {
   start_date: string;
   current_date: string;
   next_supply_date: string;
+  caravan_snapshots: { id: number; date: string }[];
   logs: ShopLog[];
   items: ShopItem[];
 }
@@ -118,10 +121,6 @@ export interface Spell {
   name: string;
   level: number;
   school: string | null;
-  casting_time: string | null;
-  range: string | null;
-  components: string | null;
-  duration: string | null;
   description: string | null;
   source_url: string | null;
 }

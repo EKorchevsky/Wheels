@@ -6,18 +6,49 @@ import { Spell, SpellPayload } from "@/types";
 import { deleteSpell, deleteSpells, fetchSpells, importSpells, saveSpell } from "@/lib/api";
 import { downloadJson } from "@/lib/download";
 import { SPELL_SCHOOLS as SCHOOLS } from "@/lib/spellSchools";
+import {
+  ChipGroup,
+  FiltersToggle,
+  GroupSelect,
+  ViewMode,
+  ViewModeSelect,
+  isViewMode,
+  toggleIn,
+  usePersistedFlag,
+} from "@/components/catalog/FilterUi";
+import SpellViews from "@/components/catalog/SpellViews";
+import { ctrlClickOpen, groupBy } from "@/components/catalog/grouping";
 
 const LEVELS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
-const PAGE_SIZE = 50;
+// «Все сразу» — заведомо больше размера справочника
+const PAGE_LIMITS: { value: number; label: string }[] = [
+  { value: 100000, label: "Все сразу" },
+  { value: 300, label: "по 300" },
+  { value: 100, label: "по 100" },
+  { value: 50, label: "по 50" },
+];
+const PAGE_LIMIT_KEY = "spells.pageLimit";
+
+type SpellGrouping = "none" | "level" | "school";
+const GROUP_OPTIONS: { key: SpellGrouping; label: string }[] = [
+  { key: "none", label: "без группировки" },
+  { key: "level", label: "круг" },
+  { key: "school", label: "школа" },
+];
+const GROUPING_KEY = "spells.grouping";
+const VIEW_MODE_KEY = "spells.viewMode";
+
+type SpellSort = "level" | "name" | "school";
+const SORT_OPTIONS: { key: SpellSort; label: string }[] = [
+  { key: "level", label: "Круг" },
+  { key: "name", label: "Название" },
+  { key: "school", label: "Школа" },
+];
 
 const EMPTY_SPELL: SpellPayload = {
   name: "",
   level: 0,
   school: null,
-  casting_time: null,
-  range: null,
-  components: null,
-  duration: null,
   description: null,
   source_url: null,
 };
@@ -73,8 +104,14 @@ function Modal({
 export default function SpellsPage() {
   const [spells, setSpells] = useState<Spell[]>([]);
   const [search, setSearch] = useState("");
-  const [filterLevel, setFilterLevel] = useState("Все");
-  const [filterSchool, setFilterSchool] = useState("Все");
+  const [filterLevels, setFilterLevels] = useState<string[]>([]);
+  const [filterSchools, setFilterSchools] = useState<string[]>([]);
+  const [sortKey, setSortKey] = useState<SpellSort>("level");
+  const [sortAsc, setSortAsc] = useState(true);
+  const [viewMode, setViewMode] = useState<ViewMode>("table");
+  const [showFilters, setShowFilters] = usePersistedFlag("spells.showFilters", true);
+  const [grouping, setGrouping] = useState<SpellGrouping>("none");
+  const [pageLimit, setPageLimit] = useState(100000);
   const [page, setPage] = useState(1);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -84,8 +121,51 @@ export default function SpellsPage() {
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
+    const saved = window.localStorage.getItem(VIEW_MODE_KEY);
+    if (isViewMode(saved)) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setViewMode(saved);
+    }
+  }, []);
+
+  useEffect(() => {
+    const saved = window.localStorage.getItem(GROUPING_KEY);
+    const option = GROUP_OPTIONS.find((o) => o.key === saved);
+    if (option) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setGrouping(option.key);
+    }
+  }, []);
+
+  useEffect(() => {
+    const saved = Number(window.localStorage.getItem(PAGE_LIMIT_KEY));
+    if (PAGE_LIMITS.some((o) => o.value === saved)) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setPageLimit(saved);
+    }
+  }, []);
+
+  function changePageLimit(next: number) {
+    setPageLimit(next);
+    setPage(1);
+    window.localStorage.setItem(PAGE_LIMIT_KEY, String(next));
+  }
+
+  function changeGrouping(next: SpellGrouping) {
+    setGrouping(next);
+    window.localStorage.setItem(GROUPING_KEY, next);
+  }
+
+  function changeViewMode(mode: ViewMode) {
+    setViewMode(mode);
+    setPage(1);
+    window.localStorage.setItem(VIEW_MODE_KEY, mode);
+  }
+
+  // Круг и школу фильтруем на клиенте (мультивыбор); на сервер уходит только поиск
+  useEffect(() => {
     let cancelled = false;
-    fetchSpells({ search, level: filterLevel, school: filterSchool })
+    fetchSpells({ search })
       .then((data) => {
         if (!cancelled) setSpells(data);
       })
@@ -93,14 +173,43 @@ export default function SpellsPage() {
     return () => {
       cancelled = true;
     };
-  }, [search, filterLevel, filterSchool, refreshTick]);
+  }, [search, refreshTick]);
 
   const reload = useCallback(() => setRefreshTick((t) => t + 1), []);
 
-  const totalPages = Math.max(1, Math.ceil(spells.length / PAGE_SIZE));
+  const levelLabels = LEVELS.map(levelLabel);
+  const selectedLevels = filterLevels.map((label) => levelLabels.indexOf(label));
+  const filtered = spells.filter(
+    (spell) =>
+      (selectedLevels.length === 0 || selectedLevels.includes(spell.level)) &&
+      (filterSchools.length === 0 || (spell.school !== null && filterSchools.includes(spell.school))),
+  );
+  const sorted = [...filtered].sort((a, b) => {
+    const byName = a.name.localeCompare(b.name, "ru");
+    let diff = 0;
+    if (sortKey === "level") diff = a.level - b.level || byName;
+    else if (sortKey === "school") diff = (a.school ?? "").localeCompare(b.school ?? "", "ru") || a.level - b.level || byName;
+    else diff = byName;
+    return sortAsc ? diff : -diff;
+  });
+
+  const pageSize = pageLimit;
+  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize));
   const currentPage = Math.min(page, totalPages);
-  const visible = spells.slice((currentPage - 1) * PAGE_SIZE, currentPage * PAGE_SIZE);
-  const hasFilters = Boolean(search.trim()) || filterLevel !== "Все" || filterSchool !== "Все";
+  const visible = sorted.slice((currentPage - 1) * pageSize, currentPage * pageSize);
+  const spellGroups = groupBy(
+    visible,
+    grouping === "none"
+      ? null
+      : grouping === "level"
+        ? (spell) => String(spell.level)
+        : (spell) => spell.school || "Без школы",
+    grouping === "level" ? LEVELS.map(String) : SCHOOLS,
+    grouping === "level" ? (key) => (key === "0" ? "Заговоры" : `${key} круг`) : undefined,
+  );
+  const hasFilters = Boolean(search.trim()) || filterLevels.length > 0 || filterSchools.length > 0;
+  // Массовое удаление на сервере понимает один круг и одну школу
+  const bulkDeletable = filterLevels.length <= 1 && filterSchools.length <= 1;
 
   function patchEditor(patch: Partial<SpellPayload>) {
     setEditor((prev) => (prev ? { ...prev, data: { ...prev.data, ...patch } } : prev));
@@ -188,9 +297,13 @@ export default function SpellsPage() {
 
   async function handleBulkDelete() {
     const what = hasFilters ? "все найденные по фильтрам заклинания" : "ВСЕ заклинания";
-    if (!confirm(`Удалить ${what} (${spells.length})?\nОтменить это нельзя.`)) return;
+    if (!confirm(`Удалить ${what} (${sorted.length})?\nОтменить это нельзя.`)) return;
     try {
-      await deleteSpells({ search, level: filterLevel, school: filterSchool });
+      await deleteSpells({
+        search,
+        level: selectedLevels.length === 1 ? String(selectedLevels[0]) : "Все",
+        school: filterSchools.length === 1 ? filterSchools[0] : "Все",
+      });
       setPage(1);
       reload();
     } catch (err: unknown) {
@@ -231,7 +344,8 @@ export default function SpellsPage() {
           <button
             type="button"
             onClick={handleBulkDelete}
-            disabled={spells.length === 0}
+            disabled={sorted.length === 0 || !bulkDeletable}
+            title={bulkDeletable ? undefined : "Массовое удаление работает с одним кругом и одной школой"}
             className={SECONDARY_BUTTON}
           >
             <Trash2 className="w-4 h-4 text-red-400" />
@@ -254,40 +368,101 @@ export default function SpellsPage() {
             className="w-full bg-zinc-900 border border-zinc-800 rounded-xl pl-9 pr-3 py-2 text-xs outline-none text-white"
           />
         </div>
+        <FiltersToggle shown={showFilters} onToggle={() => setShowFilters(!showFilters)} />
+        {showFilters && (
+          <>
         <select
-          value={filterLevel}
+          value={sortKey}
           onChange={(e) => {
-            setFilterLevel(e.target.value);
+            setSortKey(e.target.value as SpellSort);
             setPage(1);
           }}
           className={SELECT_CLASS}
+          aria-label="Сортировать по"
         >
-          <option value="Все">Все круги</option>
-          {LEVELS.map((level) => (
-            <option key={level} value={String(level)}>
-              {level === 0 ? "Заговор (0)" : level}
+          {SORT_OPTIONS.map((o) => (
+            <option key={o.key} value={o.key}>
+              Сортировка: {o.label}
             </option>
           ))}
         </select>
-        <select
-          value={filterSchool}
-          onChange={(e) => {
-            setFilterSchool(e.target.value);
+        <button
+          type="button"
+          onClick={() => {
+            setSortAsc((prev) => !prev);
             setPage(1);
           }}
-          className={SELECT_CLASS}
+          className={SECONDARY_BUTTON}
+          title="Направление сортировки"
         >
-          <option value="Все">Все школы</option>
-          {SCHOOLS.map((school) => (
-            <option key={school} value={school}>
-              {school}
+          {sortAsc ? "↑ по возрастанию" : "↓ по убыванию"}
+        </button>
+        <GroupSelect value={grouping} options={GROUP_OPTIONS} onChange={changeGrouping} />
+          </>
+        )}
+        <ViewModeSelect value={viewMode} onChange={changeViewMode} />
+        <select
+          value={pageLimit}
+          onChange={(e) => changePageLimit(Number(e.target.value))}
+          className={SELECT_CLASS}
+          aria-label="Размер страницы"
+        >
+          {PAGE_LIMITS.map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.label}
             </option>
           ))}
         </select>
       </div>
 
+      {showFilters && (
+      <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/40 p-3">
+        <ChipGroup
+          title="Круг"
+          options={levelLabels}
+          selected={filterLevels}
+          onToggle={(v) => {
+            setFilterLevels((cur) => toggleIn(cur, v));
+            setPage(1);
+          }}
+        />
+        <ChipGroup
+          title="Школа"
+          options={SCHOOLS}
+          selected={filterSchools}
+          onToggle={(v) => {
+            setFilterSchools((cur) => toggleIn(cur, v));
+            setPage(1);
+          }}
+        />
+        {hasFilters && (
+          <button
+            type="button"
+            onClick={() => {
+              setSearch("");
+              setFilterLevels([]);
+              setFilterSchools([]);
+              setPage(1);
+            }}
+            className="text-[11px] text-amber-400 hover:underline cursor-pointer"
+          >
+            Сбросить всё
+          </button>
+        )}
+      </div>
+      )}
+
       <div className="border border-zinc-800 rounded-xl overflow-hidden bg-zinc-900/40">
         <div className="overflow-x-auto">
+          {viewMode !== "table" ? (
+            <SpellViews
+              groups={spellGroups}
+              mode={viewMode}
+              levelLabel={levelLabel}
+              onEdit={openEditor}
+              onDelete={handleDelete}
+            />
+          ) : (
           <table className="w-full text-left text-xs text-zinc-300">
             <thead className="bg-zinc-900 border-b border-zinc-800 text-zinc-400 uppercase font-mono text-[10px]">
               <tr>
@@ -298,8 +473,21 @@ export default function SpellsPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-800/60">
-              {visible.map((spell) => (
-                <tr key={spell.id} className="hover:bg-zinc-900/60 transition">
+              {spellGroups.map((group) => (
+                <React.Fragment key={group.key}>
+                  {group.label && (
+                    <tr className="bg-zinc-900/80">
+                      <td colSpan={4} className="px-3 py-1.5 text-xs font-medium text-zinc-200">
+                        {group.label} <span className="text-zinc-500 font-normal">· {group.items.length}</span>
+                      </td>
+                    </tr>
+                  )}
+                  {group.items.map((spell) => (
+                <tr
+                  key={spell.id}
+                  onClickCapture={ctrlClickOpen(spell.source_url)}
+                  className="hover:bg-zinc-900/60 transition"
+                >
                   <td className="p-3 font-medium text-white">
                     <div className="flex items-center gap-1.5">
                       <span>{spell.name}</span>
@@ -345,14 +533,17 @@ export default function SpellsPage() {
                     </button>
                   </td>
                 </tr>
+                  ))}
+                </React.Fragment>
               ))}
             </tbody>
           </table>
+          )}
         </div>
 
         <div className="flex items-center justify-between p-3 border-t border-zinc-800 bg-zinc-900/60 text-xs text-zinc-400">
           <span>
-            Всего заклинаний: <strong className="text-zinc-200">{spells.length}</strong>
+            Всего заклинаний: <strong className="text-zinc-200">{sorted.length}</strong>
           </span>
           <div className="flex items-center gap-2">
             <button

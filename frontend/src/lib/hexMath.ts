@@ -64,6 +64,19 @@ export function pixelToAxial(
   offsetX: number,
   offsetY: number,
 ): { q: number; r: number } {
+  const f = pixelToFraction(px, py, orientation, radius, offsetX, offsetY);
+  return cubeRound(f.q, f.r);
+}
+
+/** Дробные осевые координаты точки. */
+function pixelToFraction(
+  px: number,
+  py: number,
+  orientation: Orientation,
+  radius: number,
+  offsetX: number,
+  offsetY: number,
+): { q: number; r: number } {
   const x = px - offsetX;
   const y = py - offsetY;
   let qf: number;
@@ -75,7 +88,7 @@ export function pixelToAxial(
     qf = ((SQRT3 / 3) * x - (1 / 3) * y) / radius;
     rf = ((2 / 3) * y) / radius;
   }
-  return cubeRound(qf, rf);
+  return { q: qf, r: rf };
 }
 
 /** Родительский 12-мильный гекс 6-мильного гекса — через его центр. */
@@ -88,7 +101,10 @@ export function getParent12mHex(
   offsetY: number,
 ): { q: number; r: number } {
   const c = axialToPixel(q6, r6, orientation, radius6(hexRadiusPx), offsetX, offsetY);
-  return pixelToAxial(c.x, c.y, orientation, hexRadiusPx, offsetX, offsetY);
+  const f = pixelToFraction(c.x, c.y, orientation, hexRadiusPx, offsetX, offsetY);
+  // Центр на ребре 12m: сдвиг уводит его всегда к одному и тому же родителю.
+  // Сдвиги по q и r разные, иначе для рёбер вдоль (1, -1) ничья осталась бы
+  return cubeRound(f.q + 1e-6, f.r + 2e-6);
 }
 
 /** Родительский 24-мильный гекс 12m- или 6m-гекса — через его центр. */

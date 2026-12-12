@@ -2,10 +2,9 @@ import math
 import random
 import re
 from datetime import date, datetime, timedelta
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 from fastapi import HTTPException
-from sqlalchemy import or_
 from sqlalchemy.orm import Session, selectinload
 
 import backend.models as models
@@ -87,21 +86,45 @@ ENSPELLED_LEVELS = {
 FEMININE_SUBS = {
     "Булава", "Вязанка дротиков", "Глефа", "Пика", "Рапира", "Секира",
     "Проклепанная кожа", "Кольчужная рубаха", "Кираса",
+    "Алебарда", "Боевая кирка", "Дубинка", "Палица", "Праща",
+    "Стрела", "Пуля для пращи", "Игла для духовой трубки",
 }
-NEUTER_SUBS = {"Копье"}
+NEUTER_SUBS = {"Копье", "Метательное копьё"}
 PLURAL_SUBS = {"Полулаты", "Латы"}
 # Только для согласования названия; подстановка заклинания зависит от is_enspelled
 ENSPELLED_BASE_RE = re.compile(
-    r"(Заговор[её]нн\w+|Зачарованн\w+|Enspelled)\s+(?:оружие|броня|доспех|weapon|armou?r)",
+    r"(Заговор[её]нн\w+|Зачарованн\w+|Enspelled)\s+(?:оружие|броня|доспехи|доспех|weapon|armou?r)\b",
     flags=re.IGNORECASE,
 )
 
 
-# Уточнение круга в конце названия: «(заговор)», «(3-й уровень)», «, заговор», «, 3-й уровень»
-LEVEL_SUFFIX_RE = re.compile(
-    r"(?:\s*\((?:заговор|[1-9]-й уровень)\)|\s*,\s*(?:заговор|[1-9]-й уровень))\s*$",
-    flags=re.IGNORECASE,
+# Слова, которые шаблон названия заменяет на подтип
+TEMPLATE_WORD_RES = (
+    re.compile(r"\bдоспехи?\b", flags=re.IGNORECASE),
+    re.compile(r"\bоружие\b", flags=re.IGNORECASE),
 )
+
+# Круг в названии: «заговор», «1 уровень», «1-го уровня», «Level 1», «1st-level»
+_LEVEL = (
+    r"(?:заговор|cantrip"
+    r"|[0-9](?:\s*-?\s*(?:й|го|ый|ой))?\s*(?:уровень|уровня|круг|круга)"
+    r"|(?:level|уровень|круг)\s*[0-9]"
+    r"|[0-9](?:st|nd|rd|th)[\s-]level)"
+)
+LEVEL_SUFFIX_RES = (
+    # «(1 уровень)» целиком
+    (re.compile(rf"\s*\(\s*{_LEVEL}\s*\)", flags=re.IGNORECASE), ""),
+    # «, 1 уровень» в конце, перед «, +1» или перед закрывающей скобкой
+    (re.compile(rf"\s*,\s*{_LEVEL}(?=\s*(?:[,)(]|$))", flags=re.IGNORECASE), ""),
+    # «(1 уровень, длинный меч)»
+    (re.compile(rf"\(\s*{_LEVEL}\s*,\s*", flags=re.IGNORECASE), "("),
+)
+
+
+def strip_level_suffix(name: str) -> str:
+    for pattern, replacement in LEVEL_SUFFIX_RES:
+        name = pattern.sub(replacement, name)
+    return name.strip()
 
 
 def enspelled_spell_names(item: models.Item, spells: list) -> list[str]:
@@ -150,9 +173,9 @@ def template_variants(
         if agreed:
             variants.append((agreed, sub))
             continue
-        for word in ("доспех", "оружие"):
-            if re.search(word, item.name, flags=re.IGNORECASE):
-                name = re.sub(word, sub, item.name, count=1, flags=re.IGNORECASE)
+        for pattern in TEMPLATE_WORD_RES:
+            if pattern.search(item.name):
+                name = pattern.sub(sub, item.name, count=1)
                 break
         else:
             name = f"{sub} ({item.name})"
@@ -163,7 +186,7 @@ def template_variants(
     if not spell_names:
         return variants
     return [
-        (f"{LEVEL_SUFFIX_RE.sub('', name or item.name)} ({spell})", sub)
+        (f"{strip_level_suffix(name or item.name)} ({spell})", sub)
         for name, sub in variants
         for spell in spell_names
     ]
@@ -197,54 +220,6 @@ def resolve_manual_item(
 
 # -- Импорт заклинаний ---------------------------------------------------------
 
-UNIT_LABELS = {
-    "action": "действие", "bonus": "бонусное действие", "reaction": "реакция",
-    "round": "раунд", "minute": "мин.", "hour": "ч.", "day": "дн.",
-    "feet": "фт.", "miles": "миль", "self": "на себя", "touch": "касание",
-    "sight": "в пределах видимости", "unlimited": "неограниченно",
-}
-
-
-def _unit(value) -> str:
-    return UNIT_LABELS.get(str(value), str(value))
-
-
-def _casting_time(value) -> str:
-    return ", ".join(f"{t.get('number', 1)} {_unit(t.get('unit', ''))}" for t in value)
-
-
-def _range(value) -> str:
-    distance = value.get("distance") or {}
-    unit = _unit(distance.get("type", value.get("type", "")))
-    amount = distance.get("amount")
-    text = f"{amount} {unit}" if amount is not None else unit
-    shape = value.get("type")
-    return text if shape in (None, "point", "special") else f"{text} ({shape})"
-
-
-def _components(value) -> str:
-    parts = [label for key, label in (("v", "В"), ("s", "С")) if value.get(key)]
-    material = value.get("m")
-    if material:
-        if isinstance(material, dict):
-            material = material.get("text")
-        parts.append(f"М ({material})" if isinstance(material, str) else "М")
-    return ", ".join(parts)
-
-
-def _duration(value) -> str:
-    result = []
-    for entry in value:
-        kind = entry.get("type")
-        if kind == "timed":
-            span = entry.get("duration") or {}
-            text = f"{span.get('amount', 1)} {_unit(span.get('type', ''))}"
-        else:
-            text = {"instant": "мгновенная", "permanent": "пока не рассеется"}.get(kind, "особая")
-        result.append(f"Концентрация, до {text}" if entry.get("concentration") else text)
-    return ", ".join(result)
-
-
 def _entries_text(node) -> str:
     if isinstance(node, str):
         return re.sub(r"\{@\w+ ([^|{}]*)[^{}]*\}", r"\1", node)
@@ -261,18 +236,6 @@ def spell_from_import(raw):
     if not isinstance(raw, dict):
         return raw
     data = dict(raw)
-    for key, expected, convert in (
-        ("casting_time", list, _casting_time),
-        ("range", dict, _range),
-        ("components", dict, _components),
-        ("duration", list, _duration),
-    ):
-        source = raw.get("time" if key == "casting_time" else key)
-        if isinstance(source, expected):
-            try:
-                data[key] = convert(source) or None
-            except (AttributeError, TypeError):
-                data[key] = None  # неожиданная структура не должна ронять импорт
     if not data.get("description") and raw.get("entries"):
         data["description"] = _entries_text(
             [raw.get("entries"), raw.get("entriesHigherLevel") or []]
@@ -281,7 +244,54 @@ def spell_from_import(raw):
 
 
 def is_order_row(inv: models.ShopInventory) -> bool:
-    return bool(inv.custom_name and inv.custom_name.startswith("[Заказ:"))
+    return inv.order_id is not None
+
+
+def remove_inventory_row(inv: models.ShopInventory, db: Session) -> None:
+    """Убирает товар с витрины; выданный или снятый спецзаказ закрывается."""
+    if inv.order_id is not None:
+        order = db.get(models.SpecialOrder, inv.order_id)
+        if order and order.status == "ready":
+            order.status = "completed"
+    db.delete(inv)
+
+
+def link_legacy_order_rows(shop_id: int, db: Session) -> None:
+    """Связывает строки «[Заказ: ...]» из старых снимков и файлов экспорта."""
+    db.flush()
+    rows = (
+        db.query(models.ShopInventory)
+        .filter(models.ShopInventory.shop_id == shop_id)
+        .order_by(models.ShopInventory.id)
+        .all()
+    )
+    used = {r.order_id for r in rows if r.order_id is not None}
+    orders = (
+        db.query(models.SpecialOrder)
+        .filter(models.SpecialOrder.shop_id == shop_id, models.SpecialOrder.status == "ready")
+        .order_by(models.SpecialOrder.id)
+        .all()
+    )
+    for row in rows:
+        name = row.custom_name or ""
+        if row.order_id is not None or not name.startswith("[Заказ:"):
+            continue
+        order = next(
+            (
+                o
+                for o in orders
+                if o.id not in used
+                and o.item_id == row.item_id
+                and name.startswith(f"[Заказ: {o.customer_name}]")
+            ),
+            None,
+        )
+        if order:
+            row.order_id = order.id
+            used.add(order.id)
+        else:
+            row.is_pinned = True
+    db.flush()
 
 
 def departure_chance(rarity: str, caravans_survived: int) -> float:
@@ -389,6 +399,8 @@ def get_shop_data(shop_id: int, db: Session) -> dict:
             "source_url": item.source_url,
             "is_base_shelf": inv.is_base_shelf,
             "caravans_survived": inv.caravans_survived,
+            "is_pinned": inv.is_pinned,
+            "order_id": inv.order_id,
         })
 
     recent_logs = (
@@ -437,12 +449,40 @@ def get_shop_data(shop_id: int, db: Session) -> dict:
         "order_speed_multiplier": shop.order_speed_multiplier,
         "rarity_weights": shop.rarity_weights,
         "referenced_items": referenced_items,
+        "caravan_snapshots": [
+            {"id": snap.id, "date": snap.created_at_sim_date.isoformat()}
+            for snap in list_caravan_snapshots(shop.id, db)
+        ],
         "items": items_data,
         "logs": logs_data,
     }
 
 
-def save_shop_snapshot(shop_id: int, db: Session, max_depth: int = 5) -> None:
+CARAVAN_SNAPSHOT_KIND = "caravan"
+CARAVAN_SNAPSHOT_DEPTH = 3
+
+
+def is_caravan_snapshot(snapshot: models.ShopSnapshot) -> bool:
+    return (snapshot.state_data or {}).get("kind") == CARAVAN_SNAPSHOT_KIND
+
+
+def list_caravan_snapshots(shop_id: int, db: Session) -> List[models.ShopSnapshot]:
+    """Снимки на даты караванов, от свежего к старому."""
+    snapshots = (
+        db.query(models.ShopSnapshot)
+        .filter(models.ShopSnapshot.shop_id == shop_id)
+        .order_by(models.ShopSnapshot.id.desc())
+        .all()
+    )
+    return [snap for snap in snapshots if is_caravan_snapshot(snap)]
+
+
+def save_shop_snapshot(
+    shop_id: int,
+    db: Session,
+    max_depth: int = 5,
+    kind: Optional[str] = None,
+) -> None:
     shop = db.query(models.Shop).filter(models.Shop.id == shop_id).first()
     if not shop:
         return
@@ -463,6 +503,8 @@ def save_shop_snapshot(shop_id: int, db: Session, max_depth: int = 5) -> None:
             "custom_sub_category": inv.custom_sub_category,
             "caravans_survived": inv.caravans_survived,
             "is_base_shelf": inv.is_base_shelf,
+            "is_pinned": inv.is_pinned,
+            "order_id": inv.order_id,
         }
         for inv in inv_items
     ]
@@ -492,6 +534,8 @@ def save_shop_snapshot(shop_id: int, db: Session, max_depth: int = 5) -> None:
         "inventory": inventory_dump,
         "orders": orders_dump,
     }
+    if kind:
+        snapshot_payload["kind"] = kind
 
     db.add(
         models.ShopSnapshot(
@@ -502,25 +546,36 @@ def save_shop_snapshot(shop_id: int, db: Session, max_depth: int = 5) -> None:
     )
     db.flush()
 
-    # Ограничиваем глубину истории снимков
+    # Глубина считается отдельно для дневных снимков и снимков караванов
     all_snapshots = (
         db.query(models.ShopSnapshot)
         .filter(models.ShopSnapshot.shop_id == shop.id)
         .order_by(models.ShopSnapshot.id.desc())
         .all()
     )
-    for old_snapshot in all_snapshots[max_depth:]:
+    same_kind = [snap for snap in all_snapshots if (snap.state_data or {}).get("kind") == kind]
+    for old_snapshot in same_kind[max_depth:]:
         db.delete(old_snapshot)
     db.flush()
 
 
-def restore_shop_snapshot(shop: models.Shop, db: Session) -> dict:
-    last_snapshot = (
-        db.query(models.ShopSnapshot)
-        .filter(models.ShopSnapshot.shop_id == shop.id)
-        .order_by(models.ShopSnapshot.id.desc())
-        .first()
-    )
+def restore_shop_snapshot(
+    shop: models.Shop,
+    db: Session,
+    snapshot_id: Optional[int] = None,
+) -> dict:
+    """Откат к снимку. Без snapshot_id: к последнему дневному; иначе к снимку каравана."""
+    query = db.query(models.ShopSnapshot).filter(models.ShopSnapshot.shop_id == shop.id)
+    if snapshot_id is not None:
+        last_snapshot = query.filter(models.ShopSnapshot.id == snapshot_id).first()
+        if last_snapshot and not is_caravan_snapshot(last_snapshot):
+            last_snapshot = None
+    else:
+        last_snapshot = next(
+            (snap for snap in query.order_by(models.ShopSnapshot.id.desc()).all()
+             if not is_caravan_snapshot(snap)),
+            None,
+        )
     if not last_snapshot:
         raise HTTPException(
             status_code=400,
@@ -540,8 +595,17 @@ def restore_shop_snapshot(shop: models.Shop, db: Session) -> dict:
     db.query(models.ShopInventory).filter(models.ShopInventory.shop_id == shop.id).delete()
     db.flush()
 
+    order_statuses = dict(
+        db.query(models.SpecialOrder.id, models.SpecialOrder.status)
+        .filter(models.SpecialOrder.shop_id == shop.id)
+        .all()
+    )
     for entry in state.get("inventory", []):
         if entry["item_id"] not in existing_item_ids:
+            continue
+        order_id = entry.get("order_id")
+        # Отменённый заказ не откатывается, значит и его товар не возвращается
+        if order_id is not None and order_statuses.get(order_id) in (None, "cancelled"):
             continue
         db.add(
             models.ShopInventory(
@@ -559,6 +623,8 @@ def restore_shop_snapshot(shop: models.Shop, db: Session) -> dict:
                 custom_sub_category=entry.get("custom_sub_category"),
                 caravans_survived=entry.get("caravans_survived", 0),
                 is_base_shelf=entry.get("is_base_shelf", False),
+                is_pinned=entry.get("is_pinned", False),
+                order_id=order_id,
             )
         )
 
@@ -579,6 +645,8 @@ def restore_shop_snapshot(shop: models.Shop, db: Session) -> dict:
             if order.id in saved_statuses and order.status != "cancelled":
                 order.status = saved_statuses[order.id]
 
+    link_legacy_order_rows(shop.id, db)
+
     db.add(
         models.ShopLog(
             shop_id=shop.id,
@@ -586,7 +654,14 @@ def restore_shop_snapshot(shop: models.Shop, db: Session) -> dict:
             message=f"⏪ Время отмотано назад на {shop.current_date.isoformat()} (из снимка истории).",
         )
     )
-    db.delete(last_snapshot)
+    if snapshot_id is not None:
+        # Откат на караван стирает всё, что было после него
+        db.query(models.ShopSnapshot).filter(
+            models.ShopSnapshot.shop_id == shop.id,
+            models.ShopSnapshot.id >= last_snapshot.id,
+        ).delete(synchronize_session=False)
+    else:
+        db.delete(last_snapshot)
     db.commit()
     db.refresh(shop)
     return get_shop_data(shop_id=shop.id, db=db)
@@ -603,7 +678,7 @@ def trigger_caravan_arrival(
     slots_limit = target_slots or shop.total_slots or 12
     interval = supply_interval_days or shop.supply_interval_days or 7
 
-    # 1. Ротация старых предметов (спецзаказы и базовую полку не трогаем)
+    # 1. Ротация старых предметов (спецзаказы, закреплённое и базовую полку не трогаем)
     current_inv = (
         db.query(models.ShopInventory)
         .options(selectinload(models.ShopInventory.item))
@@ -611,7 +686,7 @@ def trigger_caravan_arrival(
         .all()
     )
     for inv in current_inv:
-        if inv.is_base_shelf or is_order_row(inv):
+        if inv.is_base_shelf or inv.is_pinned or is_order_row(inv):
             continue
         rarity = inv.item.rarity if inv.item else "Обычный"
         survived = inv.caravans_survived or 0
@@ -632,10 +707,7 @@ def trigger_caravan_arrival(
 
     # 2. Подсчёт свободных слотов без учёта спецзаказов и базовой полки
     random_slot_filters = (
-        or_(
-            models.ShopInventory.custom_name.is_(None),
-            ~models.ShopInventory.custom_name.ilike("[Заказ:%"),
-        ),
+        models.ShopInventory.order_id.is_(None),
         models.ShopInventory.is_base_shelf.is_(False),
     )
     occupied_count = (
@@ -780,11 +852,7 @@ def simulate_npc_purchases(shop: models.Shop, db: Session) -> None:
         .filter(models.ShopInventory.shop_id == shop.id)
         .all()
     )
-    inv_items = [
-        inv
-        for inv in all_inv
-        if not (inv.custom_name and inv.custom_name.startswith("[Заказ:"))
-    ]
+    inv_items = [inv for inv in all_inv if not is_order_row(inv)]
     if not inv_items or random.random() >= 0.7:
         return
 
@@ -837,6 +905,7 @@ def process_pending_orders(shop: models.Shop, db: Session) -> None:
                     quantity=1,
                     price=order.price,
                     custom_name=f"[Заказ: {order.customer_name}] {item_name}",
+                    order=order,
                 )
             )
             db.add(

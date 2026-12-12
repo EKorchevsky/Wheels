@@ -18,8 +18,10 @@ import {
 export const API_BASE = "/api";
 
 async function parseErrorMessage(res: Response, fallback: string): Promise<string> {
+  // Поток тела читается только один раз: сначала текст, потом разбор
+  const text = await res.text().catch(() => "");
   try {
-    const data = await res.json();
+    const data = JSON.parse(text);
     if (typeof data?.detail === "string") {
       return data.detail;
     }
@@ -30,7 +32,6 @@ async function parseErrorMessage(res: Response, fallback: string): Promise<strin
       return JSON.stringify(data.detail);
     }
   } catch {
-    const text = await res.text().catch(() => "");
     if (text) return text;
   }
   return fallback;
@@ -92,9 +93,9 @@ export function deleteShop(shopId: number): Promise<{ detail: string }> {
   );
 }
 
-export function nextDay(id: number): Promise<Shop> {
+export function nextDay(id: number, days = 1): Promise<Shop> {
   return request<Shop>(
-    `/shops/${id}/next-day`,
+    `/shops/${id}/next-day?days=${days}`,
     { method: "POST" },
     "Ошибка симуляции следующего дня",
   );
@@ -105,6 +106,14 @@ export function prevDay(id: number): Promise<Shop> {
     `/shops/${id}/prev-day`,
     { method: "POST" },
     "Нельзя вернуться дальше стартовой даты",
+  );
+}
+
+export function restoreCaravan(id: number, snapshotId: number): Promise<Shop> {
+  return request<Shop>(
+    `/shops/${id}/restore-caravan/${snapshotId}`,
+    { method: "POST" },
+    "Не удалось вернуться к каравану",
   );
 }
 
@@ -170,7 +179,7 @@ export function sellShopItem(shopId: number, inventoryId: number): Promise<Shop>
 
 export function updateInventoryItem(
   inventoryId: number,
-  data: { price?: number; quantity?: number },
+  data: { price?: number; quantity?: number; is_pinned?: boolean },
 ): Promise<unknown> {
   return request<unknown>(
     `/inventory/${inventoryId}`,
@@ -245,6 +254,14 @@ export function fetchItemsPaginated(params: {
   search?: string;
   category?: string;
   rarity?: string;
+  categories?: string[];
+  rarities?: string[];
+  sub_categories?: string[];
+  is_template?: boolean;
+  is_consumable?: boolean;
+  is_enspelled?: boolean;
+  min_price?: number;
+  max_price?: number;
   sort_by?: string;
   sort_asc?: boolean;
   blacklisted_in_shop?: number;
@@ -255,6 +272,14 @@ export function fetchItemsPaginated(params: {
   if (params.search) query.set("search", params.search);
   if (params.category) query.set("category", params.category);
   if (params.rarity) query.set("rarity", params.rarity);
+  if (params.categories?.length) query.set("categories", params.categories.join(","));
+  if (params.rarities?.length) query.set("rarities", params.rarities.join(","));
+  if (params.sub_categories?.length) query.set("sub_categories", params.sub_categories.join(","));
+  if (params.is_template !== undefined) query.set("is_template", String(params.is_template));
+  if (params.is_consumable !== undefined) query.set("is_consumable", String(params.is_consumable));
+  if (params.is_enspelled !== undefined) query.set("is_enspelled", String(params.is_enspelled));
+  if (params.min_price !== undefined) query.set("min_price", String(params.min_price));
+  if (params.max_price !== undefined) query.set("max_price", String(params.max_price));
   if (params.sort_by) query.set("sort_by", params.sort_by);
   if (params.sort_asc !== undefined) query.set("sort_asc", params.sort_asc.toString());
 
@@ -266,6 +291,38 @@ export function fetchItemsPaginated(params: {
     `/items/?${query.toString()}`,
     { cache: "no-store" },
     "Ошибка загрузки предметов",
+  );
+}
+
+export interface ItemRef {
+  name: string;
+  category?: string;
+  rarity?: string;
+}
+
+export function itemsToRefs(ids: number[]): Promise<ItemRef[]> {
+  return request<ItemRef[]>(
+    "/items/refs",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    },
+    "Не удалось подготовить список к экспорту",
+  );
+}
+
+export function resolveItemRefs(
+  refs: ItemRef[],
+): Promise<{ found: { id: number; name: string }[]; missing: string[] }> {
+  return request(
+    "/items/resolve",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refs }),
+    },
+    "Не удалось сопоставить предметы с каталогом",
   );
 }
 
@@ -317,10 +374,10 @@ export async function exportCatalogJson(): Promise<void> {
 
 export function importCatalogJson(
   file: File,
-): Promise<{ created: number; skipped: number }> {
+): Promise<{ created: number; skipped: number; errors: string[] }> {
   const formData = new FormData();
   formData.append("file", file);
-  return request<{ created: number; skipped: number }>(
+  return request<{ created: number; skipped: number; errors: string[] }>(
     "/items/import/json",
     {
       method: "POST",

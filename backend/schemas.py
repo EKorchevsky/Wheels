@@ -1,3 +1,4 @@
+import re
 from datetime import date
 from typing import Dict, List, Optional
 
@@ -10,6 +11,9 @@ ITEM_TAXONOMY: Dict[str, List[str]] = {
         "Короткий лук", "Короткий меч", "Копье", "Легкий арбалет", "Молот",
         "Пика", "Полуторный меч", "Рапира", "Секира", "Тяжёлый арбалет",
         "Трезубец", "Цеп",
+        "Алебарда", "Боевая кирка", "Боевой посох", "Дубинка", "Кнут",
+        "Метательное копьё", "Моргенштерн", "Мушкет", "Палица", "Пистоль",
+        "Праща", "Серп", "Скимитар",
     ],
     "Броня": [
         "Стеганый доспех", "Кожаный доспех", "Проклепанная кожа",
@@ -17,14 +21,110 @@ ITEM_TAXONOMY: Dict[str, List[str]] = {
         "Кольчужный доспех", "Наборный доспех", "Латы",
     ],
     "Щит": [],
-    "Боеприпасы": [],
+    "Боеприпасы": ["Стрела", "Болт", "Пуля для пращи", "Игла для духовой трубки"],
     "Зелья": [],
     "Свитки": [],
-    "Чудесные предметы": [],
+    "Чудесные предметы": ["Инструмент", "Татуировка", "Священный символ"],
     "Посохи": [],
     "Волшебные палочки": [],
     "Кольца": [],
 }
+
+# Категории каталога без своей записи в ITEM_TAXONOMY → ближайшая существующая
+CATEGORY_ALIASES: Dict[str, str] = {"Жезлы": "Чудесные предметы"}
+
+# Написания из каталогов → подтип из ITEM_TAXONOMY (ключи в нижнем регистре, «ё» = «е»)
+SUBTYPE_ALIASES: Dict[str, str] = {
+    "кожаный": "Кожаный доспех",
+    "проклепанный кожаный": "Проклепанная кожа",
+    "проклепанный кожаный доспех": "Проклепанная кожа",
+    "чешуйчатый": "Чешуйчатый доспех",
+    "латный доспех": "Латы",
+    "кольчуга": "Кольчужный доспех",
+    "боеприпас для пращи": "Пуля для пращи",
+}
+
+# Классы брони и «Любой меч»-подобные группы → конкретные подтипы
+_ARMOR_CLASSES: Dict[str, List[str]] = {
+    "легкий": ["Стеганый доспех", "Кожаный доспех", "Проклепанная кожа"],
+    "средний": ["Шкурный доспех", "Кольчужная рубаха", "Чешуйчатый доспех", "Кираса", "Полулаты"],
+    "тяжелый": ["Кольчужный доспех", "Наборный доспех", "Латы"],
+}
+_WEAPON_GROUPS: Dict[str, List[str]] = {
+    "меч": ["Двуручный меч", "Длинный меч", "Короткий меч", "Полуторный меч", "Рапира", "Скимитар"],
+    "лук": ["Длинный лук", "Короткий лук"],
+    "топор": ["Боевой топор", "Секира"],
+    "арбалет": ["Легкий арбалет", "Тяжёлый арбалет"],
+}
+
+
+# Описательные слова каталога без конкретного подтипа → «любой подтип»
+_ANY_WORDS = {
+    "простое", "воинское", "воинское рукопашное", "рукопашное",
+    "боеприпас", "боеприпасы", "огнестрельное",
+}
+
+
+def _fold(text: str) -> str:
+    return text.strip().lower().replace("ё", "е")
+
+
+def expand_template_subtypes(category: str, raw: Optional[str]) -> Optional[str]:
+    """Приводит подтип DMG-шаблона к списку существующих подтипов через запятую.
+
+    «А или Б» → «А, Б»; «Любой Тяжёлый» → все тяжёлые доспехи; «кроме Шкурного» —
+    исключение; «Любое …» без конкретики → None (любой подтип категории).
+    Нераспознанное значение сохраняется как есть — его отклонит валидатор.
+    """
+    if not raw or not raw.strip():
+        return None
+    allowed = ITEM_TAXONOMY.get(category, [])
+    by_fold = {_fold(x): x for x in allowed}
+    chosen: List[str] = []
+    excluded: List[str] = []
+    unknown: List[str] = []
+    any_subtype = False
+
+    for chunk in re.split(r",|\s+или\s+", raw):
+        token = _fold(chunk)
+        if not token:
+            continue
+        if token.startswith("кроме "):
+            word = _fold(token[6:])
+            stem = word[: max(4, len(word) - 3)]  # «шкурного» → «шкурн»
+            excluded.extend(x for x in allowed if _fold(x).startswith(stem))
+            continue
+        key = token
+        for prefix in ("любой ", "любое ", "любые "):
+            if key.startswith(prefix):
+                key = key[len(prefix):]
+                break
+        found: Optional[List[str]] = None
+        if token in by_fold:
+            found = [by_fold[token]]
+        elif token in SUBTYPE_ALIASES:
+            found = [SUBTYPE_ALIASES[token]]
+        elif category == "Броня" and key in _ARMOR_CLASSES:
+            found = _ARMOR_CLASSES[key]
+        elif category == "Оружие" and key in _WEAPON_GROUPS:
+            found = _WEAPON_GROUPS[key]
+        elif token in ("любой", "любое", "любые") or key in _ANY_WORDS or token in _ANY_WORDS or any(w in token for w in ("свойств", "наносящ", "оружие", "боеприпас")):
+            any_subtype = True
+            continue
+        if found is None:
+            unknown.append(chunk.strip())
+        else:
+            chosen.extend(found)
+
+    if unknown:
+        return ", ".join(dict.fromkeys(unknown))
+    if any_subtype and not chosen:
+        return None
+    # «кроме Шкурного» без явного выбора — все подтипы категории, кроме исключённых
+    pool = chosen or (list(allowed) if excluded else [])
+    pool = [x for x in dict.fromkeys(pool) if x not in excluded]
+    return ", ".join(pool) or None
+
 
 ALLOWED_RARITIES = ["Обычный", "Необычный", "Редкий", "Очень редкий", "Легендарный"]
 
@@ -68,16 +168,11 @@ class SpellCreate(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     level: int = Field(ge=0, le=9)
     school: Optional[str] = None
-    casting_time: Optional[str] = None
-    range: Optional[str] = None
-    components: Optional[str] = None
-    duration: Optional[str] = None
     description: Optional[str] = None
     source_url: Optional[str] = None
 
     @field_validator(
-        "name", "school", "casting_time", "range", "components", "duration", "description",
-        "source_url", mode="before",
+        "name", "school", "description", "source_url", mode="before",
     )
     @classmethod
     def clean_text(cls, v):
@@ -139,6 +234,7 @@ class ItemCreate(BaseModel):
     @field_validator("category")
     @classmethod
     def validate_category(cls, v: str) -> str:
+        v = CATEGORY_ALIASES.get(v, v)
         if v not in ITEM_TAXONOMY:
             raise ValueError(
                 f"Неизвестная категория '{v}'. Разрешены: {list(ITEM_TAXONOMY.keys())}"
@@ -163,18 +259,29 @@ class ItemCreate(BaseModel):
             return self
 
         allowed_subs = ITEM_TAXONOMY.get(self.category, [])
+        by_fold = {_fold(x): x for x in allowed_subs}
 
         if self.is_template:
-            subs = [s.strip() for s in self.sub_category.split(",") if s.strip()]
-            for s in subs:
-                if s not in allowed_subs:
-                    raise ValueError(f"Подтип '{s}' недопустим. Разрешены: {allowed_subs}")
-            self.sub_category = ", ".join(subs)
+            expanded = expand_template_subtypes(self.category, self.sub_category)
+            subs = [x.strip() for x in (expanded or "").split(",") if x.strip()]
+            for sub in subs:
+                if sub not in allowed_subs:
+                    raise ValueError(f"Подтип '{sub}' недопустим. Разрешены: {allowed_subs}")
+            self.sub_category = ", ".join(subs) or None
         else:
-            if self.sub_category not in allowed_subs:
+            canonical = by_fold.get(_fold(self.sub_category)) or SUBTYPE_ALIASES.get(
+                _fold(self.sub_category)
+            )
+            if canonical not in allowed_subs and self.category not in ("Оружие", "Броня"):
+                # «Любые боеприпасы» и т. п. у обычного предмета — подтипа нет
+                if expand_template_subtypes(self.category, self.sub_category) is None:
+                    self.sub_category = None
+                    return self
+            if canonical not in allowed_subs:
                 raise ValueError(
                     f"Подтип '{self.sub_category}' недопустим. Разрешены: {allowed_subs}"
                 )
+            self.sub_category = canonical
 
         return self
 
@@ -287,6 +394,7 @@ class ShopUpdatePrice(BaseModel):
 class InventoryUpdate(BaseModel):
     quantity: Optional[int] = Field(default=None, ge=0, le=MAX_QUANTITY)
     price: Optional[int] = Field(default=None, ge=0, le=MAX_PRICE)
+    is_pinned: Optional[bool] = None
 
 
 class AddShopItemPayload(BaseModel):

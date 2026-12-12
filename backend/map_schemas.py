@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Dict, List, Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -169,6 +169,13 @@ class WatchState(BaseModel):
     ticks: List[WatchTick] = Field(default_factory=list)
     standing_orders: List[StandingOrder] = Field(default_factory=list)
     log: List[WatchLogEntry] = Field(default_factory=list, max_length=30)
+    # Переход, базы и вахты текущего дня
+    route_hex_ids: list[str] = Field(default_factory=list, max_length=10000)
+    banked_miles: float = Field(0.0, ge=0, le=100000)
+    party_scale: str = Field("6m", pattern="^(6m|12m|24m)$")
+    hub_hex_ids: list[str] = Field(default_factory=list, max_length=1000)
+    # Пустой словарь — кубики вахты ещё не брошены
+    watch_rows: list[dict[str, Any]] = Field(default_factory=list, max_length=48)
 
 
 class MapCreate(GridParams):

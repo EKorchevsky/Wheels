@@ -104,6 +104,20 @@ function Field({
   );
 }
 
+function formOf(cell: HexCell | null): HexCellPayload {
+  return {
+    region_name: cell?.region_name ?? null,
+    tier: cell?.tier ?? null,
+    biome: cell?.biome ?? null,
+    danger_level: (cell?.danger_level as DangerLevel | null) ?? null,
+    encounter_table_id: cell?.encounter_table_id ?? null,
+    discovery_status: (cell?.discovery_status as DiscoveryStatus) ?? "unknown",
+    notes_public: cell?.notes_public ?? null,
+    notes_dm: cell?.notes_dm ?? null,
+    has_road: cell?.has_road ?? false,
+  };
+}
+
 function parseCr(raw: string): number {
   if (raw.includes("/")) {
     const [a, b] = raw.split("/").map(Number);
@@ -144,17 +158,17 @@ function HexEditor({
     };
   }, []);
 
-  const [form, setForm] = useState<HexCellPayload>({
-    region_name: own?.region_name ?? null,
-    tier: own?.tier ?? null,
-    biome: own?.biome ?? null,
-    danger_level: (own?.danger_level as DangerLevel | null) ?? null,
-    encounter_table_id: own?.encounter_table_id ?? null,
-    discovery_status: (own?.discovery_status as DiscoveryStatus) ?? "unknown",
-    notes_public: own?.notes_public ?? null,
-    notes_dm: own?.notes_dm ?? null,
-    has_road: own?.has_road ?? false,
-  });
+  const [form, setForm] = useState<HexCellPayload>(() => formOf(own));
+  // Ячейку изменили извне (авто-переход, «Отметить разведанным»): переносим в форму
+  // только изменившиеся поля, чтобы не потерять несохранённые правки остальных
+  const [seen, setSeen] = useState(own);
+  if (seen !== own) {
+    setSeen(own);
+    const before = formOf(seen);
+    const after = formOf(own);
+    const changed = (Object.keys(after) as (keyof HexCellPayload)[]).filter((k) => before[k] !== after[k]);
+    setForm((f) => ({ ...f, ...Object.fromEntries(changed.map((k) => [k, after[k]])) }));
+  }
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -185,17 +199,7 @@ function HexEditor({
   const onReset = () =>
     run(async () => {
       const cell = await resetCell(mapId, selected.scale, selected.q, selected.r);
-      setForm({
-        region_name: null,
-        tier: null,
-        biome: null,
-        danger_level: null,
-        encounter_table_id: null,
-        discovery_status: "unknown",
-        notes_public: null,
-        notes_dm: null,
-        has_road: false,
-      });
+      setForm(formOf(null));
       return cell;
     });
 
@@ -234,7 +238,7 @@ function HexEditor({
           />
           Хорошая дорога
         </label>
-        {/* Хаб хранится в браузере и применяется сразу, без «Сохранить гекс» */}
+        {/* Хаб хранится в состоянии карты и применяется сразу, без «Сохранить гекс» */}
         <label className="flex items-center gap-2 text-xs text-zinc-300 cursor-pointer">
           <input
             type="checkbox"

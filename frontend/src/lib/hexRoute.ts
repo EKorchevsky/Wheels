@@ -1,17 +1,22 @@
 import { axialToPixel, hexDistance, pixelToAxial, radius24, radius6 } from "@/lib/hexMath";
 import { cellKey, resolveEffective } from "@/lib/mapApi";
-import { HEX_MILES, paceCeiling, parseHexId, TERRAIN_RULES, terrainRule, TRAVEL_PACES } from "@/lib/terrainRules";
-import type { GridParams, HexCell, HexScale, SelectedHex } from "@/types/maps";
+import { HEX_MILES, paceCeiling, parseHexId, TERRAIN_RULES, terrainRule, TRAVEL_PACES, type TravelPace } from "@/lib/terrainRules";
+import type { GridParams, HexCell, HexcrawlWatchState, HexScale, SelectedHex } from "@/types/maps";
 
 /** Шаги к шести соседям в осевых координатах. */
 const NEIGHBORS = [[1, 0], [1, -1], [0, -1], [-1, 0], [-1, 1], [0, 1]] as const;
 
 /** Потолок темпа гекса, миль за вахту; 0 — пешком не пройти (вода без дороги). */
-export function getHexMaxSpeed(hex: SelectedHex, cells: Map<string, HexCell>, grid: GridParams): number {
+export function getHexMaxSpeed(
+  hex: SelectedHex,
+  cells: Map<string, HexCell>,
+  grid: GridParams,
+  paces: readonly TravelPace[] = TRAVEL_PACES,
+): number {
   const { biome } = resolveEffective(cells, hex, grid);
   const road = cells.get(cellKey(hex.scale, hex.q, hex.r))?.has_road ?? false;
   if (!road && terrainRule(biome) === TERRAIN_RULES.water) return 0;
-  return TRAVEL_PACES[paceCeiling(biome, road)].miles;
+  return paces[paceCeiling(biome, road)].miles;
 }
 
 /** Все гексы слоя с центром в пределах карты: id -> потолок темпа. */
@@ -21,6 +26,7 @@ export function hexesOnScale(
   grid: GridParams,
   width: number,
   height: number,
+  paces?: readonly TravelPace[],
 ): Map<string, number> {
   const { orientation: o, hex_radius_px: R12, offset_x: ox, offset_y: oy } = grid;
   const radius = scale === "6m" ? radius6(R12) : scale === "24m" ? radius24(R12) : R12;
@@ -34,7 +40,7 @@ export function hexesOnScale(
     for (let r = Math.min(...rs) - 1; r <= Math.max(...rs) + 1; r++) {
       const c = axialToPixel(q, r, o, radius, ox, oy);
       if (c.x < 0 || c.y < 0 || c.x > width || c.y > height) continue;
-      result.set(cellKey(scale, q, r), getHexMaxSpeed({ scale, q, r }, cells, grid));
+      result.set(cellKey(scale, q, r), getHexMaxSpeed({ scale, q, r }, cells, grid, paces));
     }
   }
   return result;
@@ -119,14 +125,32 @@ export function findHexRoute(
   return null;
 }
 
-/** Расход миль вдоль маршрута: сколько гексов пройдено и что осталось. */
-export function advanceRoute(hexCount: number, size: number, progress: number, budget: number) {
-  const total = progress + budget;
-  const passed = Math.min(hexCount, Math.floor(total / size));
+const round2 = (x: number) => Math.round(x * 100) / 100;
+
+/**
+ * Расход времени вдоль маршрута: каждый гекс проходится на своей скорости.
+ * speeds — мили за вахту для каждого гекса, time и left — в долях вахты.
+ * Если не пройден ни один гекс, всё время уходит в progress.
+ */
+export function advanceRoute(speeds: number[], size: number, progress: number, time: number) {
+  let passed = 0;
+  let left = time;
+  let done = progress;
+  while (passed < speeds.length && speeds[passed] > 0) {
+    const need = Math.max(0, size - done) / speeds[passed];
+    // Допуск гасит округление остатка до сотых мили
+    if (left + 1e-3 < need) break;
+    left = Math.max(0, left - need);
+    done = 0;
+    passed++;
+  }
   return passed === 0
-    ? { passed, progress: total, banked: 0 }
-    : { passed, progress: 0, banked: total - passed * size };
+    ? { passed, progress: round2(done + left * (speeds[0] ?? 0)), left: 0 }
+    : { passed, progress: 0, left };
 }
+
+/** Остаток времени в милях выбранного темпа. */
+export const bankMiles = (left: number, desiredMiles: number) => round2(left * desiredMiles);
 
 export interface RouteStats {
   /** Осталось миль до цели */
@@ -145,23 +169,24 @@ export function routeStats(
   desiredMiles: number,
   progress: number,
   banked: number,
+  paces?: readonly TravelPace[],
 ): RouteStats | null {
   const hexes = ids.map(parseHexId).filter((h): h is SelectedHex => h !== null);
   if (hexes.length === 0) return null;
   const size = HEX_MILES[hexes[0].scale];
-  const speeds = hexes.map((h) => Math.min(desiredMiles, getHexMaxSpeed(h, cells, grid)));
+  const speeds = hexes.map((h) => Math.min(desiredMiles, getHexMaxSpeed(h, cells, grid, paces)));
   const miles = Math.max(0, hexes.length * size - progress);
   const slowest = Math.min(...speeds);
   const blocked = slowest === 0;
   let watches = 0;
   let i = 0;
   let done = progress;
-  let rest = banked;
+  let rest = banked / desiredMiles;
   while (!blocked && i < speeds.length && watches < 999) {
-    const step = advanceRoute(speeds.length - i, size, done, speeds[i] + rest);
+    const step = advanceRoute(speeds.slice(i), size, done, 1 + rest);
     i += step.passed;
     done = step.progress;
-    rest = step.banked;
+    rest = step.left;
     watches++;
   }
   return { miles, watches, slowTo: !blocked && slowest < desiredMiles ? slowest : null, blocked };
@@ -174,19 +199,59 @@ export function routeSummary({ miles, watches }: RouteStats): string {
   return `${miles} м · ~${watches} ${one ? "вахта" : few ? "вахты" : "вахт"}`;
 }
 
-const hubKey = (mapId: number) => `hub_hex_ids_${mapId}`;
+// Раньше эти поля жили только в браузере; ключи удаляются после переноса в БД
+const legacyKeys = (mapId: number) => ({
+  banked: `wheels:banked-miles:${mapId}`,
+  scale: `wheels:party-scale:${mapId}`,
+  route: `wheels:route:${mapId}`,
+  hubs: `hub_hex_ids_${mapId}`,
+});
 
-export function loadHubs(mapId: number): string[] {
+function readList(key: string): string[] {
   try {
-    const v: unknown = JSON.parse(localStorage.getItem(hubKey(mapId)) ?? "[]");
+    const v: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
     return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
   } catch {
     return [];
   }
 }
 
-export function saveHubs(mapId: number, ids: string[]) {
+/** Дополняет пустые поля состояния из БД старыми значениями из localStorage. */
+export function withLegacyWatch(mapId: number, ws: HexcrawlWatchState) {
+  const keys = legacyKeys(mapId);
+  const target = ws.target_hex_id;
+  let found = false;
+  let banked = 0;
+  let scale: string | null = null;
   try {
-    localStorage.setItem(hubKey(mapId), JSON.stringify(ids));
+    found = Object.values(keys).some((k) => localStorage.getItem(k) !== null);
+    banked = Math.max(0, Number(localStorage.getItem(keys.banked)) || 0);
+    scale = localStorage.getItem(keys.scale);
+  } catch {}
+  const route = readList(keys.route);
+  const state: HexcrawlWatchState = {
+    ...ws,
+    banked_miles: ws.banked_miles || banked,
+    party_scale:
+      ws.party_scale !== "6m"
+        ? ws.party_scale
+        : scale === "6m" || scale === "12m" || scale === "24m"
+          ? scale
+          : (parseHexId(target)?.scale ?? "6m"),
+    route_hex_ids: ws.route_hex_ids.length
+      ? ws.route_hex_ids
+      : !target
+        ? []
+        : route[route.length - 1] === target
+          ? route
+          : [target],
+    hub_hex_ids: ws.hub_hex_ids.length ? ws.hub_hex_ids : readList(keys.hubs),
+  };
+  return { state, found };
+}
+
+export function clearLegacyWatch(mapId: number) {
+  try {
+    Object.values(legacyKeys(mapId)).forEach((k) => localStorage.removeItem(k));
   } catch {}
 }

@@ -3,7 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { rollDice } from "@/lib/diceRoller";
 import { fetchTables, rollTable } from "@/lib/encounterApi";
-import { cellKey, moveParty, resolveEffective, updateMap } from "@/lib/mapApi";
+import { cellKey, moveParty, resolveEffective } from "@/lib/mapApi";
 import type { RollResult, TableSummary } from "@/types/encounters";
 import type {
   DangerLevel,
@@ -14,11 +14,12 @@ import type {
   HexMapSummary,
   PartyState,
   SelectedHex,
+  WatchRow,
   WatchTick,
 } from "@/types/maps";
 import { DANGER_LABELS } from "./HexInfoPanel";
 import TerrainCheatsheet from "./TerrainCheatsheet";
-import { advanceRoute, findHexRoute, getHexMaxSpeed, hexesOnScale, routeStats, routeSummary, type HexRoute } from "@/lib/hexRoute";
+import { advanceRoute, bankMiles, findHexRoute, getHexMaxSpeed, hexesOnScale, routeStats, routeSummary, type HexRoute } from "@/lib/hexRoute";
 import {
   HEX_MILES,
   isAdjacentToParty,
@@ -26,7 +27,8 @@ import {
   partyHexAtTarget,
   rollWeather,
   terrainRule,
-  TRAVEL_PACES,
+  dailyTravelLimit,
+  travelPaces,
 } from "@/lib/terrainRules";
 
 const BTN = "px-2.5 py-1 rounded-lg text-xs font-medium text-white disabled:opacity-50 cursor-pointer";
@@ -63,12 +65,10 @@ function reactionLabel(rs: HexcrawlRulesetConfig, total: number): string {
 const VIS_LABEL = { poor: "Плохая", moderate: "Средняя", clear: "Ясная" } as const;
 type Visibility = keyof typeof VIS_LABEL;
 type Outcome = "none" | "wandering" | "exploration";
-/** done — вахта закрыта пошаговым действием; условия броска зафиксированы. */
-type Row = {
-  d1: number;
-  d2: number;
-  done?: { pace: string; moving: boolean; danger: string | null; biome: string | null; action: string };
-};
+type Row = WatchRow;
+// В watch_state «кубики не брошены» хранится пустым объектом
+const decodeRows = (stored: Partial<Row>[]): (Row | null)[] => stored.map((r) => ("d1" in r ? (r as Row) : null));
+const encodeRows = (rows: (Row | null)[]): Partial<Row>[] => rows.map((r) => r ?? {});
 
 interface Props {
   mapId: number;
@@ -87,7 +87,7 @@ interface Props {
   watchState: HexcrawlWatchState;
   playerMode: boolean;
   onMoved: (map: HexMapSummary, cell: HexCell | null) => void;
-  onSaved: (day: number, ws: HexcrawlWatchState) => void;
+  onSave: (day: number, ws: HexcrawlWatchState) => Promise<void>;
 }
 
 
@@ -115,7 +115,7 @@ export default function WatchConsole(p: Props) {
   const runningRef = useRef(false);
   const [notice, setNotice] = useState<string | null>(null);
   // null — кубики этой вахты ещё не брошены
-  const [rows, setRows] = useState<(Row | null)[]>([]);
+  const rows = decodeRows(ws.watch_rows);
   // Отсекает ответ таблицы, пришедший после перехода к другой вахте
   const detailsSeq = useRef(0);
   const [sel, setSel] = useState<{ i: number; kind: "encounter" | "location" } | null>(null);
@@ -173,16 +173,19 @@ export default function WatchConsole(p: Props) {
     : [];
   const nextHex = parseHexId(route[0] ?? null);
   const targetOwn = target ? (cells.get(cellKey(target.scale, target.q, target.r)) ?? null) : null;
-  const wanted = Math.max(0, TRAVEL_PACES.findIndex((x) => x.key === paceKey));
-  const desiredMiles = TRAVEL_PACES[wanted].miles;
+  const paces = travelPaces(rs.paces);
+  const wanted = Math.max(0, paces.findIndex((x) => x.key === paceKey));
+  const desiredMiles = paces[wanted].miles;
+  const maxSpeed = (hex: SelectedHex) => getHexMaxSpeed(hex, cells, grid, paces);
+  const travelLimit = dailyTravelLimit(h);
   /** Темп вахты: желаемый, но не выше потолка следующего гекса. */
   const paceTo = (hex: SelectedHex | null) => {
-    const max = hex ? getHexMaxSpeed(hex, cells, grid) : 0;
-    const miles = max ? Math.min(desiredMiles, max) : desiredMiles;
-    return TRAVEL_PACES.find((x) => x.miles === miles) ?? TRAVEL_PACES[wanted];
+    const max = hex ? maxSpeed(hex) : 0;
+    if (!max || max >= desiredMiles) return paces[wanted];
+    return paces.find((x) => x.miles === max) ?? paces[wanted];
   };
   const travelKey: string = paceTo(nextHex).key;
-  const stats = routeStats(route, cells, grid, desiredMiles, ws.progress_miles, ws.banked_miles);
+  const stats = routeStats(route, cells, grid, desiredMiles, ws.progress_miles, ws.banked_miles, paces);
   const paceOf = (k: string) => rs.paces[k] ?? Object.values(rs.paces)[0];
   // current_watch — следующая свободная вахта; больше числа вахт = день исчерпан
   const nextIdx = ws.current_watch - 1;
@@ -199,12 +202,12 @@ export default function WatchConsole(p: Props) {
   const canStep = (hex: SelectedHex) => !!party && hex.scale === partyScale && isAdjacentToParty(hex, party, grid);
   const selectedId = selected ? cellKey(selected.scale, selected.q, selected.r) : null;
   const canGo = !!selected && !!party && selected.scale === partyScale && selectedId !== partyHexId;
-  const stepTo = selected && canStep(selected) && getHexMaxSpeed(selected, cells, grid) > 0 ? selected : null;
+  const stepTo = selected && canStep(selected) && maxSpeed(selected) > 0 ? selected : null;
   const otherScale = party && selected && selected.scale !== partyScale ? selected.scale : null;
   const targetBlocked = !!target && (!nextHex || !canStep(nextHex) || !!stats?.blocked);
   const hubsHere = p.hubIds.filter((id) => parseHexId(id)?.scale === partyScale);
   const canGoHome = !!partyHex && hubsHere.length > 0 && !hubsHere.includes(partyHexId!);
-  const forced = ws.travel_watches_today > 2;
+  const forced = ws.travel_watches_today > travelLimit;
   const fmt = (x: number) => `${String(x % 24).padStart(2, "0")}:00`;
   const hoursOf = (i: number) => `${fmt(i * h)}–${fmt((i + 1) * h)}`;
   /** Исход вахты; незакрытые пересчитываются при смене темпа без переброса. */
@@ -238,8 +241,7 @@ export default function WatchConsole(p: Props) {
     setBusy(true);
     setError(null);
     try {
-      const u = await updateMap(mapId, { travel_day: d, watch_state: w });
-      p.onSaved(u.travel_day, w);
+      await p.onSave(d, w);
       return true;
     } catch (e) {
       setError(errMsg(e));
@@ -284,7 +286,7 @@ export default function WatchConsole(p: Props) {
     }
   };
 
-  const hexMap = () => hexesOnScale(partyScale, cells, grid, p.mapWidth, p.mapHeight);
+  const hexMap = () => hexesOnScale(partyScale, cells, grid, p.mapWidth, p.mapHeight, paces);
   const setRoute = (found: HexRoute) => {
     setNotice(null);
     setError(null);
@@ -322,8 +324,8 @@ export default function WatchConsole(p: Props) {
     action: string,
     hex: PartyState | null,
     arrived: boolean,
-    prior: (Row | null)[] = rows,
   ) => {
+    const prior = decodeRows(w.watch_rows);
     const i = w.current_watch - 1;
     const eff = hex ? resolveEffective(cells, { scale: "6m", q: hex.q, r: hex.r }, grid) : null;
     const hexDanger = eff?.danger_level ?? null;
@@ -335,24 +337,25 @@ export default function WatchConsole(p: Props) {
     };
     const nextRows = Array.from({ length: rs.watches_per_day }, (_, j) => prior[j] ?? null);
     nextRows[i] = row;
-    setRows(nextRows);
     const { outcome } = outcomeOf(row);
     if (arrived || outcome !== "none") {
       resetDetails();
       setSel(outcome === "none" ? null : { i, kind: outcome === "exploration" ? "location" : "encounter" });
     }
     const seq = detailsSeq.current;
-    const closed = { ...w, current_watch: Math.min(i + 2, 48) };
+    const closed = { ...w, current_watch: Math.min(i + 2, 48), watch_rows: encodeRows(nextRows) };
     const ok = await commit(closed);
     const table = eff?.encounter_table_id ?? null;
     if (outcome === "wandering" && table !== null) await doTable(table, seq);
-    return { ok, w: closed, rows: nextRows, outcome };
+    return { ok, w: closed, outcome };
   };
 
-  /** Ведёт «П» по маршруту на budget миль; излишек после перехода уходит в остаток вахты. */
-  const walk = async (w: HexcrawlWatchState, path: string[], from: PartyState | null, budget: number) => {
+  /** Ведёт «П» по маршруту time вахт; излишек после перехода уходит в остаток вахты. */
+  const walk = async (w: HexcrawlWatchState, path: string[], from: PartyState | null, time: number) => {
     const size = HEX_MILES[parseHexId(path[0])!.scale];
-    const step = advanceRoute(path.length, size, w.progress_miles, budget);
+    // У каждого гекса свой потолок скорости
+    const speeds = path.map((id) => Math.min(desiredMiles, maxSpeed(parseHexId(id)!)));
+    const step = advanceRoute(speeds, size, w.progress_miles, time);
     let hex = from;
     let moved = 0;
     let last: SelectedHex | null = null;
@@ -378,7 +381,7 @@ export default function WatchConsole(p: Props) {
         target_hex_id: arrived ? null : path[path.length - 1],
         route_hex_ids: rest,
         progress_miles: step.progress,
-        banked_miles: failed ? w.progress_miles + budget - moved * size : step.banked,
+        banked_miles: bankMiles(failed ? advanceRoute(speeds.slice(0, moved), size, w.progress_miles, time).left : step.left, desiredMiles),
         party_scale: last?.scale ?? w.party_scale,
       },
     };
@@ -408,7 +411,7 @@ export default function WatchConsole(p: Props) {
         path = [cellKey(stepTo.scale, stepTo.q, stepTo.r)];
         w = { ...ws, progress_miles: 0 };
       }
-      const res = await walk({ ...w, banked_miles: 0 }, path, party, ws.banked_miles);
+      const res = await walk({ ...w, banked_miles: 0 }, path, party, ws.banked_miles / desiredMiles);
       if (res) await commit(res.w);
     });
 
@@ -417,7 +420,6 @@ export default function WatchConsole(p: Props) {
     w: HexcrawlWatchState,
     path: string[],
     hex: PartyState | null,
-    prior: (Row | null)[],
     lost: boolean,
   ) => {
     const pace = paceTo(parseHexId(path[0]));
@@ -425,25 +427,25 @@ export default function WatchConsole(p: Props) {
     // Сбились с пути: мили не начисляются, остаток сохраняется
     const res = lost
       ? { w: started, hex, arrived: false, failed: false }
-      : await walk({ ...started, banked_miles: 0 }, path, hex, pace.miles + w.banked_miles);
+      : await walk({ ...started, banked_miles: 0 }, path, hex, 1 + w.banked_miles / desiredMiles);
     if (!res) return null;
-    const closed = await closeWatch(res.w, pace.key, lost ? "сбились" : "путь", res.hex, res.arrived, prior);
+    const closed = await closeWatch(res.w, pace.key, lost ? "сбились" : "путь", res.hex, res.arrived);
     return { ...closed, hex: res.hex, arrived: res.arrived, ok: closed.ok && !res.failed };
   };
   const travelWatch = (lost: boolean) =>
     exclusive(async () => {
       if (!target || targetBlocked || dayDone) return;
-      await stepWatch(ws, route, party, rows, lost);
+      await stepWatch(ws, route, party, lost);
     });
 
-  /** До 6 вахт подряд: стоп на цели, событии или лимите 8 часов. */
+  /** Вахты подряд: стоп на цели, событии или лимите 8 часов. */
   const autoTravel = () =>
     exclusive(async () => {
       if (!target || targetBlocked || dayDone) return;
       const limit = "Достигнут лимит 8 ч (далее Тел. DC 11+)";
-      let state = { w: ws, hex: party, rows };
-      for (let n = 0; n < 6; n++) {
-        if (state.w.travel_watches_today >= 2) {
+      let state = { w: ws, hex: party };
+      for (let n = 0; n < rs.watches_per_day; n++) {
+        if (state.w.travel_watches_today >= travelLimit) {
           setNotice(limit);
           return;
         }
@@ -452,7 +454,7 @@ export default function WatchConsole(p: Props) {
           return;
         }
         const path = n === 0 ? route : state.w.route_hex_ids;
-        const res = await stepWatch(state.w, path, state.hex, state.rows, false);
+        const res = await stepWatch(state.w, path, state.hex, false);
         if (!res || !res.ok) return;
         if (res.arrived) {
           setNotice("Партия прибыла на место");
@@ -462,9 +464,9 @@ export default function WatchConsole(p: Props) {
           setNotice(`Остановка: событие в вахте В${res.w.current_watch - 1}`);
           return;
         }
-        state = { w: res.w, hex: res.hex, rows: res.rows };
+        state = { w: res.w, hex: res.hex };
       }
-      if (state.w.travel_watches_today >= 2) setNotice(limit);
+      if (state.w.travel_watches_today >= travelLimit) setNotice(limit);
     });
 
   /** Вахта на месте: изучение текущего гекса, в счётчик пути не идёт. */
@@ -489,18 +491,17 @@ export default function WatchConsole(p: Props) {
   };
 
   const rollDay = () => {
-    setRows(
-      Array.from({ length: rs.watches_per_day }, (_, i) =>
-        i < nextIdx
-          ? (rows[i] ?? null)
-          : { d1: rollDice(dieFormula)?.total ?? 0, d2: rollDice(dieFormula)?.total ?? 0 },
-      ),
+    const rolled = Array.from({ length: rs.watches_per_day }, (_, i) =>
+      i < nextIdx
+        ? (rows[i] ?? null)
+        : { d1: rollDice(dieFormula)?.total ?? 0, d2: rollDice(dieFormula)?.total ?? 0 },
     );
+    void commit({ ...ws, watch_rows: encodeRows(rolled) });
     setSel(null);
     resetDetails();
   };
   const setRow = (i: number, patch: Partial<Row>) =>
-    setRows((r) => r.map((x, j) => (j === i && x ? { ...x, ...patch } : x)));
+    void commit({ ...ws, watch_rows: encodeRows(rows.map((x, j) => (j === i && x ? { ...x, ...patch } : x))) });
   const openRow = (i: number, kind: "encounter" | "location") => {
     resetDetails();
     setSel({ i, kind });
@@ -577,11 +578,10 @@ export default function WatchConsole(p: Props) {
     const n = rs.watches_per_day;
     const next = ws.ticks.map((t) => ({ ...t, remaining_watches: Math.max(0, t.remaining_watches - n) }));
     setExpired(next.filter((t) => t.remaining_watches === 0).map((t) => t.label));
-    const w = { ...ws, ticks: next, current_watch: 1, travel_watches_today: 0, banked_miles: 0, weather: rollWeather() };
+    const w = { ...ws, ticks: next, current_watch: 1, travel_watches_today: 0, banked_miles: 0, watch_rows: [], weather: rollWeather() };
     const d = day + 1;
     setDay(d);
     setWs(w);
-    setRows([]);
     setSel(null);
     setNotice(null);
     resetDetails();
@@ -657,7 +657,7 @@ export default function WatchConsole(p: Props) {
         <div className="space-y-1">
           <span className="text-zinc-400">Темп группы</span>
           <div className="grid grid-cols-3 gap-1">
-            {TRAVEL_PACES.map((x, i) => (
+            {paces.map((x, i) => (
               <button
                 key={x.key}
                 type="button"
@@ -737,7 +737,7 @@ export default function WatchConsole(p: Props) {
           </button>
         )}
         <p className={forced ? "text-rose-400 font-medium" : "text-zinc-400"}>
-          В пути сегодня: {ws.travel_watches_today} / 2 вахт · {dayDone ? "все вахты дня закрыты" : `следующая: В${ws.current_watch}`}
+          В пути сегодня: {ws.travel_watches_today} / {travelLimit} вахт · {dayDone ? "все вахты дня закрыты" : `следующая: В${ws.current_watch}`}
           {forced && " · Форсированный марш (Тел. DC 11+)"}
         </p>
         {ws.weather && (

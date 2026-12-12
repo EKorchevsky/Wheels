@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { cellKey, mergeRuleset, mergeWatchState, updateMap } from "@/lib/mapApi";
 import type {
   GridParams,
@@ -9,13 +9,12 @@ import type {
   HexcrawlWatchState,
   HexMapDetail,
   HexMapSummary,
-  HexScale,
   PartyState,
   SelectedHex,
 } from "@/types/maps";
 import type { Point } from "@/lib/hexMath";
-import { loadHubs, routeStats, routeSummary, saveHubs } from "@/lib/hexRoute";
-import { TRAVEL_PACES } from "@/lib/terrainRules";
+import { clearLegacyWatch, routeStats, routeSummary, withLegacyWatch } from "@/lib/hexRoute";
+import { travelPaces } from "@/lib/terrainRules";
 import GridCalibrationPanel, { type LayerSettings } from "./GridCalibrationPanel";
 import HexcrawlSettingsModal from "./HexcrawlSettingsModal";
 import HexInfoPanel from "./HexInfoPanel";
@@ -30,40 +29,6 @@ function gridOf(m: GridParams): GridParams {
     offset_y: m.offset_y,
     zoom_threshold: m.zoom_threshold,
   };
-}
-
-// banked_miles и party_scale бэкенд не хранит — переживает перезагрузку через localStorage
-const bankKey = (mapId: number) => `wheels:banked-miles:${mapId}`;
-
-function loadBanked(mapId: number): number {
-  try {
-    return Math.max(0, Number(localStorage.getItem(bankKey(mapId))) || 0);
-  } catch {
-    return 0;
-  }
-}
-
-const scaleKey = (mapId: number) => `wheels:party-scale:${mapId}`;
-
-function loadScale(mapId: number): HexScale | null {
-  try {
-    const v = localStorage.getItem(scaleKey(mapId));
-    return v === "6m" || v === "12m" || v === "24m" ? v : null;
-  } catch {
-    return null;
-  }
-}
-
-const routeKey = (mapId: number) => `wheels:route:${mapId}`;
-
-/** Маршрут из localStorage, только если он ведёт к сохранённой на сервере цели. */
-function loadRoute(mapId: number, target: string | null): string[] {
-  if (!target) return [];
-  try {
-    const v: unknown = JSON.parse(localStorage.getItem(routeKey(mapId)) ?? "[]");
-    if (Array.isArray(v) && v[v.length - 1] === target) return v as string[];
-  } catch {}
-  return [target];
 }
 
 /** Монтируется с key={map.id}: состояние сбрасывается при смене карты. */
@@ -83,27 +48,42 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
   );
   const [day, setDay] = useState(map.travel_day);
   const [ruleset, setRuleset] = useState(() => mergeRuleset(map.ruleset_config));
-  const [watchState, setWatchState] = useState(() => {
-    const merged = mergeWatchState(map.watch_state);
-    return {
-      ...merged,
-      banked_miles: loadBanked(map.id),
-      party_scale: loadScale(map.id) ?? merged.party_scale,
-      route_hex_ids: loadRoute(map.id, merged.target_hex_id),
-    };
-  });
+  const [initial] = useState(() => withLegacyWatch(map.id, mergeWatchState(map.watch_state)));
+  const [watchState, setWatchState] = useState(initial.state);
+  const [hubs, setHubs] = useState(initial.state.hub_hex_ids);
+  // Ref-ы: сохранения идут из долгих цепочек, где пропсы и состояние уже устарели
+  const hubsRef = useRef(hubs);
+  const watchRef = useRef(watchState);
+  const queueRef = useRef<Promise<unknown>>(Promise.resolve());
+
+  /** Единственная точка записи watch_state: по очереди и всегда с актуальными базами. */
+  const saveWatch = useCallback(
+    async (ws: HexcrawlWatchState, extra: { travel_day?: number; ruleset_config?: HexcrawlRulesetConfig } = {}) => {
+      const next = { ...ws, hub_hex_ids: hubsRef.current };
+      watchRef.current = next;
+      const request = queueRef.current
+        .catch(() => undefined)
+        .then(() => updateMap(map.id, { ...extra, watch_state: next }));
+      queueRef.current = request;
+      const updated = await request;
+      clearLegacyWatch(map.id);
+      setDay(updated.travel_day);
+      setWatchState(next);
+      return updated;
+    },
+    [map.id],
+  );
+
+  // Перенос старых данных из браузера в БД
   useEffect(() => {
-    try {
-      localStorage.setItem(bankKey(map.id), String(watchState.banked_miles));
-      localStorage.setItem(scaleKey(map.id), watchState.party_scale);
-      localStorage.setItem(routeKey(map.id), JSON.stringify(watchState.route_hex_ids));
-    } catch {}
-  }, [map.id, watchState.banked_miles, watchState.party_scale, watchState.route_hex_ids]);
-  const [hubs, setHubs] = useState(() => loadHubs(map.id));
+    if (initial.found) saveWatch(watchRef.current).catch(() => undefined);
+  }, [initial, saveWatch]);
+
   const toggleHub = (id: string) => {
     const next = hubs.includes(id) ? hubs.filter((x) => x !== id) : [...hubs, id];
+    hubsRef.current = next;
     setHubs(next);
-    saveHubs(map.id, next);
+    saveWatch(watchRef.current).catch((e) => setError(e instanceof Error ? e.message : "Ошибка сохранения"));
   };
   const [paceKey, setPaceKey] = useState("normal");
   const [settingsVersion, setSettingsVersion] = useState(0);
@@ -125,13 +105,15 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
   const layersDirty =
     layers.zoom_threshold_12m !== ruleset.zoom_threshold_12m ||
     layers.visible_scales.join() !== ruleset.visible_scales.join();
+  const paces = travelPaces(ruleset.paces);
   const stats = routeStats(
     watchState.route_hex_ids,
     cells,
     grid,
-    TRAVEL_PACES.find((x) => x.key === paceKey)?.miles ?? TRAVEL_PACES[0].miles,
+    (paces.find((x) => x.key === paceKey) ?? paces[0]).miles,
     watchState.progress_miles,
     watchState.banked_miles,
+    paces,
   );
   const routeLabel = !stats
     ? ""
@@ -186,9 +168,8 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
   };
 
   const saveHexcrawl = async (rs: HexcrawlRulesetConfig, ws: HexcrawlWatchState) => {
-    const updated = await updateMap(map.id, { ruleset_config: rs, watch_state: ws });
+    const updated = await saveWatch(ws, { ruleset_config: rs });
     setRuleset(mergeRuleset(updated.ruleset_config));
-    setWatchState({ ...mergeWatchState(updated.watch_state), banked_miles: ws.banked_miles, party_scale: ws.party_scale, route_hex_ids: ws.route_hex_ids });
     setLayerDraft({});
     setSettingsVersion((v) => v + 1);
   };
@@ -287,9 +268,8 @@ export default function MapWorkspace({ map }: { map: HexMapDetail }) {
           watchState={watchState}
           playerMode={playerMode}
           onMoved={onMoved}
-          onSaved={(d, ws) => {
-            setDay(d);
-            setWatchState(ws);
+          onSave={async (travelDay, ws) => {
+            await saveWatch(ws, { travel_day: travelDay });
           }}
         />
         </div>

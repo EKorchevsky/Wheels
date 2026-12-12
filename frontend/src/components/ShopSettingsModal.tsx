@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useState } from "react";
-import { X } from "lucide-react";
+import React, { useRef, useState } from "react";
+import { Download, Upload, X } from "lucide-react";
+import { itemsToRefs, resolveItemRefs, type ItemRef } from "@/lib/api";
 import CatalogResults from "@/components/CatalogResults";
 import { BaseShelfEntry, CatalogItem, Shop, ShopSettings } from "@/types";
 
@@ -46,17 +47,58 @@ function ItemChips({
   ids,
   nameOf,
   onRemove,
+  onExport,
+  onImport,
 }: {
   title: string;
   hint: string;
   ids: number[];
   nameOf: (id: number) => string;
   onRemove: (id: number) => void;
+  onExport?: () => void;
+  onImport?: (file: File) => void;
 }) {
+  const fileRef = useRef<HTMLInputElement>(null);
   return (
     <div className="space-y-1.5">
-      <div className="text-zinc-300 font-medium">
-        {title} ({ids.length})
+      <div className="flex items-center gap-2 text-zinc-300 font-medium">
+        <span className="flex-1">
+          {title} ({ids.length})
+        </span>
+        {onImport && (
+          <>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="application/json,.json"
+              className="hidden"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = "";
+                if (file) onImport(file);
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileRef.current?.click()}
+              className="flex items-center gap-1 text-zinc-400 hover:text-zinc-200 font-normal cursor-pointer"
+              title="Добавить предметы из JSON-файла к списку"
+            >
+              <Upload className="w-3.5 h-3.5" /> Импорт
+            </button>
+          </>
+        )}
+        {onExport && (
+          <button
+            type="button"
+            onClick={onExport}
+            disabled={ids.length === 0}
+            className="flex items-center gap-1 text-zinc-400 hover:text-zinc-200 font-normal cursor-pointer disabled:opacity-30"
+            title="Скачать список в JSON"
+          >
+            <Download className="w-3.5 h-3.5" /> Экспорт
+          </button>
+        )}
       </div>
       <div className="text-zinc-500">{hint}</div>
       <div className="flex flex-wrap gap-1.5">
@@ -116,6 +158,47 @@ export default function ShopSettingsModal({
     const total = weightSum > 0 ? weightSum : Object.values(DEFAULT_RARITY_WEIGHTS).reduce((a, b) => a + b, 0);
     const value = weightSum > 0 ? Number(shownWeights[rarity]) || 0 : DEFAULT_RARITY_WEIGHTS[rarity];
     return `${Number(((value / total) * 100).toFixed(2))}%`;
+  }
+
+  const [listNote, setListNote] = useState<string | null>(null);
+
+  async function exportList(kind: "blacklist" | "whitelist", ids: number[]) {
+    try {
+      const refs = await itemsToRefs(ids);
+      const blob = new Blob([JSON.stringify({ kind, items: refs }, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${kind}-${(name || "shop").replace(/[^\p{L}\p{N}_-]+/gu, "_")}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setListNote(null);
+    } catch (err) {
+      setListNote(err instanceof Error ? err.message : "Ошибка экспорта");
+    }
+  }
+
+  async function importList(file: File, setList: React.Dispatch<React.SetStateAction<number[]>>) {
+    try {
+      const data = JSON.parse(await file.text());
+      const refs: ItemRef[] = (Array.isArray(data) ? data : data?.items ?? [])
+        .map((x: unknown) => (typeof x === "string" ? { name: x } : x))
+        .filter((x: ItemRef) => x && typeof x.name === "string");
+      if (refs.length === 0) throw new Error("В файле нет предметов");
+      const { found, missing } = await resolveItemRefs(refs);
+      setNames((prev) => ({ ...prev, ...Object.fromEntries(found.map((i) => [i.id, i.name])) }));
+      setList((prev) => {
+        const next = new Set(prev);
+        found.forEach((i) => next.add(i.id));
+        return Array.from(next);
+      });
+      setListNote(
+        `Импорт: добавлено ${found.length}` +
+          (missing.length ? `, не найдено в каталоге: ${missing.length} (${missing.slice(0, 5).join(", ")}${missing.length > 5 ? "…" : ""})` : ""),
+      );
+    } catch (err) {
+      setListNote(err instanceof Error ? err.message : "Не удалось прочитать файл");
+    }
   }
 
   function remember(item: CatalogItem) {
@@ -362,6 +445,8 @@ export default function ShopSettingsModal({
           ids={whitelist}
           nameOf={nameOf}
           onRemove={(id) => setWhitelist((prev) => prev.filter((x) => x !== id))}
+          onExport={() => exportList("whitelist", whitelist)}
+          onImport={(f) => importList(f, setWhitelist)}
         />
         <ItemChips
           title="Чёрный список"
@@ -369,7 +454,10 @@ export default function ShopSettingsModal({
           ids={blacklist}
           nameOf={nameOf}
           onRemove={(id) => setBlacklist((prev) => prev.filter((x) => x !== id))}
+          onExport={() => exportList("blacklist", blacklist)}
+          onImport={(f) => importList(f, setBlacklist)}
         />
+        {listNote && <div className="text-amber-400">{listNote}</div>}
 
         <div className="space-y-1.5">
           <input

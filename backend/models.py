@@ -36,10 +36,6 @@ class Spell(Base):
     # 0 — заговор, 1–9 — круги
     level = Column(Integer, nullable=False, default=0, server_default="0")
     school = Column(String, nullable=True)
-    casting_time = Column(String, nullable=True)
-    range = Column(String, nullable=True)
-    components = Column(String, nullable=True)
-    duration = Column(String, nullable=True)
     source_url = Column(String, nullable=True)
     description = Column(Text, nullable=True)
 
@@ -106,9 +102,19 @@ class ShopInventory(Base):
     custom_sub_category = Column(String, nullable=True)
     caravans_survived = Column(Integer, nullable=False, default=0, server_default="0")
     is_base_shelf = Column(Boolean, nullable=False, default=False, server_default=false())
+    # Закреплённый товар не уезжает с караваном
+    is_pinned = Column(Boolean, nullable=False, default=False, server_default=false())
+    # Спецзаказ, ради которого строка лежит на витрине
+    order_id = Column(
+        Integer,
+        ForeignKey("special_orders.id", ondelete="SET NULL", name="fk_shop_inventory_order_id"),
+        nullable=True,
+        index=True,
+    )
 
     shop = relationship("Shop", back_populates="inventory")
     item = relationship("Item")
+    order = relationship("SpecialOrder")
 
 
 class ShopSnapshot(Base):

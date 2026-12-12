@@ -204,18 +204,29 @@ export interface WatchLogEntry {
   summary: string;
 }
 
+export interface WatchRow {
+  d1: number;
+  d2: number;
+  /** Вахта закрыта пошаговым действием; условия броска зафиксированы */
+  done?: { pace: string; moving: boolean; danger: string | null; biome: string | null; action: string };
+}
+
 export interface HexcrawlWatchState {
   log?: WatchLogEntry[];
   current_watch: number;
   progress_miles: number;
-  /** Запас миль текущей вахты (только фронтенд: бэкенд поле не хранит) */
+  /** Запас миль текущей вахты, в милях выбранного темпа */
   banked_miles: number;
-  /** Слой, на котором стоит «П» (только фронтенд, как и banked_miles) */
+  /** Слой, на котором стоит «П» */
   party_scale: HexScale;
   /** Цель перехода в формате cellKey: "12m:q:r" */
   target_hex_id: string | null;
-  /** Оставшиеся гексы маршрута до target_hex_id (только фронтенд, как и banked_miles) */
+  /** Оставшиеся гексы маршрута до target_hex_id */
   route_hex_ids: string[];
+  /** Базы / хабы партии */
+  hub_hex_ids: string[];
+  /** Вахты текущего дня; пустой объект — кубики не брошены */
+  watch_rows: Partial<WatchRow>[];
   travel_watches_today: number;
   weather: string | null;
   ticks: WatchTick[];

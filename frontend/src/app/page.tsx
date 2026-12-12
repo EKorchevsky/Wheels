@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import {
   Ban,
   Calendar,
+  CalendarDays,
   ChevronLeft,
   ChevronRight,
   ClipboardCopy,
@@ -13,6 +14,7 @@ import {
   Filter,
   Package,
   Pencil,
+  Pin,
   Plus,
   PlusCircle,
   Scroll,
@@ -38,6 +40,7 @@ import {
   fetchTaxonomy,
   nextDay,
   prevDay,
+  restoreCaravan,
   sellShopItem,
   toggleShopBlacklist,
   updateInventoryItem,
@@ -68,6 +71,17 @@ const RARITY_COLORS: Record<string, string> = {
   Легендарный: "text-amber-400 border-amber-800/50 bg-amber-950/20",
 };
 
+function formatEuDate(iso?: string | null): string {
+  const m = iso?.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[3]}.${m[2]}.${m[1]}` : "—";
+}
+
+function addDaysIso(iso: string, days: number): string {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
 function getErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : "Неизвестная ошибка";
 }
@@ -78,6 +92,7 @@ export default function ShopPage() {
   const [shop, setShop] = useState<Shop | null>(null);
   const [selectedMultiplier, setSelectedMultiplier] = useState<string>("1.0");
   const [busy, setBusy] = useState(false);
+  const dateJumpRef = useRef<HTMLInputElement>(null);
   const busyRef = useRef(false);
   const shopIdRef = useRef<number | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -247,6 +262,7 @@ export default function ShopPage() {
       async (current) => {
         await cancelSpecialOrder(current.id, orderId);
         await loadOrders(current.id);
+        applyShop(await fetchShop(current.id));
       },
       (message) => alert("Ошибка отмены заказа: " + message),
     );
@@ -255,7 +271,7 @@ export default function ShopPage() {
   function copyMarkdownToClipboard() {
     if (!shop) return;
     let md = `### 🏬 Витрина лавки: ${shop.name} (${shop.city})\n`;
-    md += `*Дата: ${shop.current_date}* | *Множитель цен: x${Number(shop.price_multiplier || 1.0).toFixed(1)}*\n\n`;
+    md += `*Дата: ${formatEuDate(shop.current_date)}* | *Множитель цен: x${Number(shop.price_multiplier || 1.0).toFixed(1)}*\n\n`;
     md += "| Предмет | Категория | Редкость | Кол-во | Цена |\n";
     md += "| :--- | :--- | :--- | :---: | :---: |\n";
 
@@ -273,6 +289,14 @@ export default function ShopPage() {
   async function handleQuickSell(inventoryId: number) {
     await runShopAction(async (current) => {
       applyShop(await sellShopItem(current.id, inventoryId));
+      await loadOrders(current.id);
+    });
+  }
+
+  async function handleTogglePin(inventoryId: number, pinned: boolean) {
+    await runShopAction(async (current) => {
+      await updateInventoryItem(inventoryId, { is_pinned: pinned });
+      applyShop(await fetchShop(current.id));
     });
   }
 
@@ -319,6 +343,27 @@ export default function ShopPage() {
     }, setError);
   }
 
+  async function handleJumpToDate(target: string) {
+    if (!shop?.current_date || !target) return;
+    const days = Math.round(
+      (Date.parse(`${target}T00:00:00Z`) - Date.parse(`${shop.current_date}T00:00:00Z`)) / 86400000,
+    );
+    if (!Number.isFinite(days) || days < 1) return;
+    await runShopAction(async (current) => {
+      setError(null);
+      applyShop(await nextDay(current.id, days));
+      await loadOrders(current.id);
+    }, setError);
+  }
+
+  async function handleRestoreCaravan(snapshotId: number) {
+    await runShopAction(async (current) => {
+      setError(null);
+      applyShop(await restoreCaravan(current.id, snapshotId));
+      await loadOrders(current.id);
+    }, setError);
+  }
+
   async function handlePrevDay() {
     await runShopAction(async (current) => {
       setError(null);
@@ -344,6 +389,7 @@ export default function ShopPage() {
     await runShopAction(async (current) => {
       await deleteInventoryItem(inventoryId);
       applyShop(await fetchShop(current.id));
+      await loadOrders(current.id);
     });
   }
 
@@ -374,6 +420,7 @@ export default function ShopPage() {
     await runShopAction(async (current) => {
       await updateInventoryItem(inventoryId, { quantity: newQty });
       applyShop(await fetchShop(current.id));
+      await loadOrders(current.id);
     });
   }
 
@@ -464,7 +511,40 @@ export default function ShopPage() {
           </button>
           <div className="flex items-center gap-2 text-sm font-medium">
             <Calendar className="w-4 h-4 text-zinc-400" />
-            <span>{shop?.current_date || "—"}</span>
+            <span>{formatEuDate(shop?.current_date)}</span>
+            <input
+              ref={dateJumpRef}
+              type="date"
+              tabIndex={-1}
+              aria-hidden="true"
+              className="sr-only"
+              min={shop?.current_date ? addDaysIso(shop.current_date, 1) : undefined}
+              value=""
+              onChange={(e) => handleJumpToDate(e.target.value)}
+            />
+            <button
+              type="button"
+              onClick={() => dateJumpRef.current?.showPicker?.()}
+              disabled={locked || !shop}
+              className="p-1 hover:bg-zinc-800 rounded-lg transition cursor-pointer disabled:opacity-40"
+              title="Перейти на выбранную дату"
+            >
+              <CalendarDays className="w-4 h-4 text-sky-400" />
+            </button>
+            <select
+              value=""
+              onChange={(e) => e.target.value && handleRestoreCaravan(Number(e.target.value))}
+              disabled={locked || !shop?.caravan_snapshots?.length}
+              title="Вернуться на дату одного из последних караванов"
+              className="bg-zinc-800 border border-zinc-700 rounded px-1.5 py-0.5 text-xs outline-none cursor-pointer disabled:opacity-40"
+            >
+              <option value="">⏪ Караваны</option>
+              {(shop?.caravan_snapshots ?? []).map((c) => (
+                <option key={c.id} value={c.id}>
+                  {formatEuDate(c.date)}
+                </option>
+              ))}
+            </select>
           </div>
           <button
             type="button"
@@ -666,6 +746,18 @@ export default function ShopPage() {
                     >
                       <ShoppingBag className="w-3 h-3" />
                       Продать
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleTogglePin(item.inventory_id, !item.is_pinned)}
+                      hidden={item.is_base_shelf || item.order_id !== null}
+                      disabled={locked}
+                      aria-pressed={item.is_pinned}
+                      className={`${item.is_pinned ? "text-sky-400" : "text-zinc-500"} hover:text-sky-300 transition p-1 cursor-pointer disabled:opacity-40`}
+                      title={item.is_pinned ? "Открепить (сможет уехать с караваном)" : "Закрепить на витрине"}
+                    >
+                      <Pin className={`w-3.5 h-3.5 ${item.is_pinned ? "fill-current" : ""}`} />
                     </button>
 
                     <button
@@ -933,7 +1025,7 @@ export default function ShopPage() {
                               : "bg-amber-950/50 text-amber-400 border-amber-800"
                           }`}
                         >
-                          {o.status === "ready" ? "Готов к выдаче" : "В пути"}
+                          {o.status === "ready" ? "Готов к выдаче" : o.status === "completed" ? "Выдан" : "В пути"}
                         </span>
                       </div>
                       <span className="text-zinc-500 text-[11px] block mt-0.5">
