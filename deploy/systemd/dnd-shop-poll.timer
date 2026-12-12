@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll origin/main for DnD Shop deploys
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=dnd-shop-poll.service
+
+[Install]
+WantedBy=timers.target
