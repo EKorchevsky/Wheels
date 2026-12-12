@@ -1,0 +1,17 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+
+.venv
+**/__pycache__
+**/*.pyc
+**/*.pyo
+tmp
+
+frontend/node_modules
+frontend/.next
+frontend/out
+
+backend/uploads
