@@ -1,0 +1,11 @@
+[Unit]
+Description=DnD Shop poll origin/main and deploy
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/dnd-shop
+Environment=HOME=%h
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus
+ExecStart=%h/dnd-shop/ops/poll-deploy.sh
+TimeoutStartSec=1800
