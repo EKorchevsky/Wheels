@@ -31,6 +31,9 @@ services:
       dockerfile: frontend/Dockerfile
     environment:
       BACKEND_URL: http://backend:8000
+      # Без этих переменных в .env compose не запустится, чтобы сайт не остался открытым
+      BASIC_AUTH_USER: ${BASIC_AUTH_USER:?set BASIC_AUTH_USER in .env}
+      BASIC_AUTH_PASSWORD: ${BASIC_AUTH_PASSWORD:?set BASIC_AUTH_PASSWORD in .env}
     ports:
       - "3000:3000"
     depends_on: 
