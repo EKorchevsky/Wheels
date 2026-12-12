@@ -108,6 +108,9 @@ function SubCategorySelector({
     return null;
   }
 
+  // Как на бэкенде: без подтипа нельзя только обычному оружию и броне
+  const subRequired = category === "Оружие" || category === "Броня";
+
   const toggleWeaponFilter = (key: WeaponFilter) => {
     const next = new Set(weaponFilters);
     if (next.has(key)) next.delete(key);
@@ -183,12 +186,12 @@ function SubCategorySelector({
         </div>
       ) : (
         <select
-          required
+          required={subRequired}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           className="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-2 outline-none text-zinc-200"
         >
-          <option value="">Выберите тип...</option>
+          <option value="">{subRequired ? "Выберите тип..." : "Без типа"}</option>
           {options.map((sub) => (
             <option key={sub} value={sub}>
               {sub}
