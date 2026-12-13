@@ -202,11 +202,10 @@ export default function BestiaryTab({
     ["environment", "exclude_environments", "Любой биом", filters?.environments ?? [], biomeLabel],
     ["tag", "exclude_tags", "Любой тег", filters?.tags ?? [], (v) => v],
   ];
-  const flags: ["is_legendary" | "has_spellcasting" | "can_fly" | "is_named_npc", string][] = [
+  const flags: ["is_legendary" | "has_spellcasting" | "can_fly", string][] = [
     ["is_legendary", "Легендарные"],
     ["has_spellcasting", "Заклинатели"],
     ["can_fly", "Летающие"],
-    ["is_named_npc", "Именные НИПы"],
   ];
   const sortBy: MonsterSortBy = query.sort_by ?? "name";
   const sortDir = query.sort_dir ?? "asc";
@@ -285,6 +284,11 @@ export default function BestiaryTab({
               onChange={(value) => patch({ [key]: value || undefined })}
             />
           ))}
+          <TriState
+            label="Именные НИПы"
+            value={query.is_named_npc}
+            onChange={(value) => patch({ is_named_npc: value ?? undefined })}
+          />
           <button
             type="button"
             onClick={() => setAdvancedOpen(!advancedOpen)}

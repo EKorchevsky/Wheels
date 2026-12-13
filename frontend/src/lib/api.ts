@@ -248,9 +248,7 @@ export function fetchTaxonomy(): Promise<Taxonomy> {
   return request<Taxonomy>("/items/meta/taxonomy", {}, "Не удалось загрузить таксономию");
 }
 
-export function fetchItemsPaginated(params: {
-  page?: number;
-  limit?: number;
+export interface ItemFilters {
   search?: string;
   category?: string;
   rarity?: string;
@@ -262,13 +260,11 @@ export function fetchItemsPaginated(params: {
   is_enspelled?: boolean;
   min_price?: number;
   max_price?: number;
-  sort_by?: string;
-  sort_asc?: boolean;
   blacklisted_in_shop?: number;
-}): Promise<PaginatedItemsResponse> {
+}
+
+function itemQuery(params: ItemFilters): URLSearchParams {
   const query = new URLSearchParams();
-  if (params.page) query.set("page", params.page.toString());
-  if (params.limit) query.set("limit", params.limit.toString());
   if (params.search) query.set("search", params.search);
   if (params.category) query.set("category", params.category);
   if (params.rarity) query.set("rarity", params.rarity);
@@ -280,12 +276,20 @@ export function fetchItemsPaginated(params: {
   if (params.is_enspelled !== undefined) query.set("is_enspelled", String(params.is_enspelled));
   if (params.min_price !== undefined) query.set("min_price", String(params.min_price));
   if (params.max_price !== undefined) query.set("max_price", String(params.max_price));
-  if (params.sort_by) query.set("sort_by", params.sort_by);
-  if (params.sort_asc !== undefined) query.set("sort_asc", params.sort_asc.toString());
-
   if (params.blacklisted_in_shop !== undefined) {
     query.set("blacklisted_in_shop", params.blacklisted_in_shop.toString());
   }
+  return query;
+}
+
+export function fetchItemsPaginated(
+  params: ItemFilters & { page?: number; limit?: number; sort_by?: string; sort_asc?: boolean },
+): Promise<PaginatedItemsResponse> {
+  const query = itemQuery(params);
+  if (params.page) query.set("page", params.page.toString());
+  if (params.limit) query.set("limit", params.limit.toString());
+  if (params.sort_by) query.set("sort_by", params.sort_by);
+  if (params.sort_asc !== undefined) query.set("sort_asc", params.sort_asc.toString());
 
   return request<PaginatedItemsResponse>(
     `/items/?${query.toString()}`,
@@ -358,6 +362,14 @@ export async function deleteCatalogItem(itemId: number): Promise<void> {
     `/items/${itemId}`,
     { method: "DELETE" },
     "Ошибка удаления предмета",
+  );
+}
+
+export function deleteCatalogItems(filters: ItemFilters): Promise<{ deleted: number }> {
+  return request<{ deleted: number }>(
+    `/items/?${itemQuery(filters)}`,
+    { method: "DELETE" },
+    "Ошибка массового удаления",
   );
 }
 

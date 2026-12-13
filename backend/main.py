@@ -107,10 +107,7 @@ def get_taxonomy():
     }
 
 
-@app.get("/items/", tags=["Items"])
-def get_items(
-    page: int = 1,
-    limit: int = 25,
+def filtered_items(
     search: Optional[str] = None,
     category: Optional[str] = None,
     rarity: Optional[str] = None,
@@ -122,14 +119,10 @@ def get_items(
     is_enspelled: Optional[bool] = None,
     min_price: Optional[int] = None,
     max_price: Optional[int] = None,
-    sort_by: str = "name",
-    sort_asc: bool = True,
     blacklisted_in_shop: Optional[int] = None,
     db: Session = Depends(get_db),
 ):
-    safe_page = max(1, page)
-    safe_limit = max(1, min(limit, 5000))
-
+    """Общие фильтры списка каталога и массового удаления."""
     query = db.query(models.Item)
     if search:
         query = query.filter(models.Item.name.ilike(f"%{search.strip()}%"))
@@ -171,6 +164,19 @@ def get_items(
         if not shop:
             raise HTTPException(status_code=404, detail="Магазин не найден")
         query = query.filter(models.Item.id.in_(shop.blacklisted_items or []))
+    return query
+
+
+@app.get("/items/", tags=["Items"])
+def get_items(
+    page: int = 1,
+    limit: int = 25,
+    sort_by: str = "name",
+    sort_asc: bool = True,
+    query=Depends(filtered_items),
+):
+    safe_page = max(1, page)
+    safe_limit = max(1, min(limit, 5000))
 
     total = query.count()
 
@@ -261,29 +267,47 @@ def update_catalog_item(
     return item
 
 
+def purge_items(ids: List[int], db: Session) -> None:
+    """Удаляет предметы вместе с товарами на полках и ссылками из настроек лавок.
+
+    Спецзаказы на них каскадно удаляет сама база.
+    """
+    # Блокируем все лавки в порядке id, чтобы не пересечься с их операциями
+    shops = db.query(models.Shop).order_by(models.Shop.id).with_for_update().all()
+    gone = set(ids)
+
+    db.query(models.ShopInventory).filter(models.ShopInventory.item_id.in_(ids)).delete(
+        synchronize_session=False
+    )
+
+    for shop in shops:
+        blacklist = list(shop.blacklisted_items or [])
+        if gone & set(blacklist):
+            shop.blacklisted_items = [i for i in blacklist if i not in gone]
+        if gone & set(shop.whitelist or []):
+            shop.whitelist = [i for i in shop.whitelist if i not in gone]
+        if any(e["item_id"] in gone for e in (shop.base_shelf or [])):
+            shop.base_shelf = [e for e in shop.base_shelf if e["item_id"] not in gone]
+
+    db.query(models.Item).filter(models.Item.id.in_(ids)).delete(synchronize_session=False)
+
+
+@app.delete("/items/", tags=["Items"])
+def delete_catalog_items(query=Depends(filtered_items), db: Session = Depends(get_db)):
+    """Массовое удаление по тем же фильтрам, что и список; без фильтров — всё."""
+    ids = [i for (i,) in query.with_entities(models.Item.id).all()]
+    purge_items(ids, db)
+    db.commit()
+    return {"deleted": len(ids)}
+
+
 @app.delete("/items/{item_id}", tags=["Items"])
 def delete_catalog_item(item_id: int, db: Session = Depends(get_db)):
     item = db.query(models.Item).filter(models.Item.id == item_id).first()
     if not item:
         raise HTTPException(status_code=404, detail="Предмет не найден")
 
-    # Блокируем все лавки в порядке id, чтобы не пересечься с их операциями
-    shops = db.query(models.Shop).order_by(models.Shop.id).with_for_update().all()
-
-    db.query(models.ShopInventory).filter(models.ShopInventory.item_id == item_id).delete()
-
-    for shop in shops:
-        blacklist = list(shop.blacklisted_items or [])
-        if item_id in blacklist:
-            blacklist.remove(item_id)
-            shop.blacklisted_items = blacklist
-            flag_modified(shop, "blacklisted_items")
-        if item_id in (shop.whitelist or []):
-            shop.whitelist = [i for i in shop.whitelist if i != item_id]
-        if any(e["item_id"] == item_id for e in (shop.base_shelf or [])):
-            shop.base_shelf = [e for e in shop.base_shelf if e["item_id"] != item_id]
-
-    db.delete(item)
+    purge_items([item_id], db)
     db.commit()
     return {"status": "ok", "deleted_id": item_id}
 

@@ -21,6 +21,7 @@ import EnspelledSettings, { EMPTY_ENSPELLED } from "@/components/EnspelledSettin
 import {
   createItem,
   deleteCatalogItem,
+  deleteCatalogItems,
   exportCatalogJson,
   fetchItemsPaginated,
   fetchTaxonomy,
@@ -330,13 +331,11 @@ export default function CatalogPage() {
     flagEnspelled, minPrice, maxPrice,
   ]);
 
-  useEffect(() => {
-    let cancelled = false;
+  // Одни и те же фильтры для списка и для массового удаления
+  function currentFilters() {
     const min = minPrice.trim() === "" ? undefined : Number(minPrice);
     const max = maxPrice.trim() === "" ? undefined : Number(maxPrice);
-    fetchItemsPaginated({
-      page,
-      limit: pageLimit,
+    return {
       search,
       categories: filterCategories,
       rarities: filterRarities,
@@ -346,6 +345,15 @@ export default function CatalogPage() {
       is_enspelled: flagEnspelled ? true : undefined,
       min_price: Number.isFinite(min) ? min : undefined,
       max_price: Number.isFinite(max) ? max : undefined,
+    };
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchItemsPaginated({
+      ...currentFilters(),
+      page,
+      limit: pageLimit,
       sort_by: sortField,
       sort_asc: sortAsc,
     })
@@ -492,6 +500,24 @@ export default function CatalogPage() {
     }
   }
 
+  async function handleBulkDelete() {
+    const what = hasFilters ? "все найденные по фильтрам предметы" : "ВЕСЬ каталог";
+    if (
+      !confirm(
+        `Удалить ${what} (${totalCount})?\nОни исчезнут и с полок лавок вместе со спецзаказами на них. Отменить это нельзя.`,
+      )
+    ) {
+      return;
+    }
+    try {
+      await deleteCatalogItems(currentFilters());
+      setPage(1);
+      reloadItems();
+    } catch (err: unknown) {
+      alert(getErrorMessage(err));
+    }
+  }
+
   async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -573,6 +599,15 @@ export default function CatalogPage() {
           >
             <Download className="w-4 h-4 text-zinc-400" />
             Экспорт JSON
+          </button>
+          <button
+            type="button"
+            onClick={handleBulkDelete}
+            disabled={totalCount === 0}
+            className="bg-zinc-900 border border-zinc-800 hover:border-zinc-700 text-zinc-200 px-3.5 py-2 rounded-xl text-xs font-medium flex items-center gap-2 transition cursor-pointer disabled:opacity-40 disabled:cursor-default"
+          >
+            <Trash2 className="w-4 h-4 text-red-400" />
+            {hasFilters ? "Удалить найденные" : "Очистить всё"}
           </button>
         </div>
       </div>
